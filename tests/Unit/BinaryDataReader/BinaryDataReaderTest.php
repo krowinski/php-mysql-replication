@@ -109,6 +109,16 @@ class BinaryDataReaderTest extends TestCase
             ->readIntBeBySize(666);
     }
 
+    public function testShouldReadUInt16Be(): void
+    {
+        self::assertSame(0xFFFE, $this->getBinaryRead("\xFF\xFE")->readUInt16Be());
+    }
+
+    public function testShouldReadUInt24Be(): void
+    {
+        self::assertSame(0xFFFEFD, $this->getBinaryRead("\xFF\xFE\xFD")->readUInt24Be());
+    }
+
     public function testShouldReadInt16(): void
     {
         $expected = 1000;
