@@ -13,6 +13,7 @@ use MySQLReplication\Definitions\ConstEventType;
 use MySQLReplication\Event\DTO\EventDTO;
 use MySQLReplication\Event\EventSubscribers;
 use MySQLReplication\MySQLReplicationFactory;
+use MySQLReplication\Socket\Socket;
 
 /**
  * Your db configuration
@@ -28,6 +29,8 @@ $binLogStream = new MySQLReplicationFactory(
         ->withHeartbeatPeriod(60)
         ->withEventsIgnore([ConstEventType::HEARTBEAT_LOG_EVENT->value])
         ->build(),
+    // the timeout must be longer than the heartbeat period above, without heartbeats an idle stream times out
+    socket: new Socket(180.0),
     logger: new Logger('replicator', [new StreamHandler(STDOUT)])
 );
 
