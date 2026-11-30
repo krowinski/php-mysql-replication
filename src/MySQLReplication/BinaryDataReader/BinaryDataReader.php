@@ -310,6 +310,18 @@ class BinaryDataReader
         return $re >= 0x800000 ? $re - 0x1000000 : $re;
     }
 
+    public function readUInt16Be(): int
+    {
+        return self::unpack('n', $this->read(self::UNSIGNED_SHORT_LENGTH))[1];
+    }
+
+    public function readUInt24Be(): int
+    {
+        $data = self::unpack('C3', $this->read(self::UNSIGNED_INT24_LENGTH));
+
+        return ($data[1] << 16) | ($data[2] << 8) | $data[3];
+    }
+
     public function readInt32Be(): int
     {
         $re = self::unpack('N', $this->read(self::UNSIGNED_INT32_LENGTH))[1];

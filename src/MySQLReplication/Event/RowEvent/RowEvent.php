@@ -728,7 +728,7 @@ class RowEvent extends EventCommon
      */
     protected function getTime2(ColumnDTO $columnDTO): string
     {
-        $intPart = $this->readUInt24Be() - 0x800000;
+        $intPart = $this->binaryDataReader->readUInt24Be() - 0x800000;
         $fsp = $columnDTO->fsp;
 
         // fraction bytes and the factor that turns them into microseconds
@@ -741,8 +741,8 @@ class RowEvent extends EventCommon
 
         $frac = match ($fracBytes) {
             1 => $this->binaryDataReader->readUInt8(),
-            2 => $this->readUInt16Be(),
-            3 => $this->readUInt24Be(),
+            2 => $this->binaryDataReader->readUInt16Be(),
+            3 => $this->binaryDataReader->readUInt24Be(),
             default => 0,
         };
         // a negative value stores its fraction as a borrow from the integer part
@@ -770,20 +770,6 @@ class RowEvent extends EventCommon
         }
 
         return $datetime;
-    }
-
-    private function readUInt24Be(): int
-    {
-        $bytes = $this->binaryDataReader->read(3);
-
-        return (ord($bytes[0]) << 16) | (ord($bytes[1]) << 8) | ord($bytes[2]);
-    }
-
-    private function readUInt16Be(): int
-    {
-        $bytes = $this->binaryDataReader->read(2);
-
-        return (ord($bytes[0]) << 8) | ord($bytes[1]);
     }
 
     protected function getDate(): ?string

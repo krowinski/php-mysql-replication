@@ -1,5 +1,10 @@
 # Release Notes
 
+## Unreleased
+
+- Change: `TIME(n)` and `TIMESTAMP(n)` fractions always have six digits, so a zero fraction is now `.000000` instead of `.0` and `.012` is now `.012000` instead of `.12000` (#162)
+- Change: `TIME` values can be negative or over 24 hours, e.g. `-01:02:03` and `30:00:00` instead of `01:02:03` and `06:00:00` (#162)
+
 ## [v10.0.0](https://github.com/krowinski/php-mysql-replication/releases/tag/v10.0.0) (2026-07-08)
 
 - Fix typo in attribute list by @maxxer (#139)
