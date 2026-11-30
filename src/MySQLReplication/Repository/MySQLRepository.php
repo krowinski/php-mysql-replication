@@ -7,6 +7,7 @@ namespace MySQLReplication\Repository;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception;
 use MySQLReplication\BinLog\BinLogException;
+use MySQLReplication\BinLog\BinLogServerInfo;
 use MySQLReplication\Exception\MySQLReplicationException;
 
 class MySQLRepository implements RepositoryInterface, PingableConnection
@@ -113,12 +114,9 @@ class MySQLRepository implements RepositoryInterface, PingableConnection
 
     public function getMasterStatus(): MasterStatusDTO
     {
-        $version = $this->getVersion();
         $query = 'SHOW MASTER STATUS';
 
-        // MySQL 8.4 removed SHOW MASTER STATUS; MariaDB keeps it, and its "10.x"/"11.x"
-        // version string must not be compared against the MySQL version line.
-        if (!str_contains($version, 'MariaDB') && version_compare($version, '8.4.0') >= 0) {
+        if (BinLogServerInfo::isMySql84OrNewer($this->getVersion())) {
             $query = 'SHOW BINARY LOG STATUS';
         }
 

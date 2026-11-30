@@ -239,6 +239,7 @@ class MySQLRepositoryTest extends TestCase
     {
         yield 'MySQL 5.7' => ['5.7.44-log', 'SHOW MASTER STATUS'];
         yield 'MySQL 8.0' => ['8.0.46', 'SHOW MASTER STATUS'];
+        yield 'MySQL 8.4.0 with a suffix' => ['8.4.0-commercial', 'SHOW BINARY LOG STATUS'];
         yield 'MySQL 8.4' => ['8.4.13', 'SHOW BINARY LOG STATUS'];
         yield 'MySQL 9.7' => ['9.7.4', 'SHOW BINARY LOG STATUS'];
         yield 'MySQL 26.10' => ['26.10.0', 'SHOW BINARY LOG STATUS'];
