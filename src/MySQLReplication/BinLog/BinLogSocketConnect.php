@@ -220,10 +220,7 @@ class BinLogSocketConnect
 
         if ($this->config->heartbeatPeriod > 0.00) {
             // master_heartbeat_period is in nanoseconds
-            // MariaDB never adopted MySQL 8.0.26+'s master->source renaming, so a
-            // MariaDB version string (e.g. "10.6.15-MariaDB") must not take this branch
-            // even though version_compare() would otherwise treat "10" as >= "8.4.0".
-            if (!$this->binLogServerInfo->isMariaDb() && version_compare($this->repository->getVersion(), '8.4.0') >= 0) {
+            if (BinLogServerInfo::isMySql84OrNewer($this->repository->getVersion())) {
                 $this->executeSQL('SET @source_heartbeat_period = ' . $this->config->heartbeatPeriod * 1000000000);
             } else {
                 $this->executeSQL('SET @master_heartbeat_period = ' . $this->config->heartbeatPeriod * 1000000000);

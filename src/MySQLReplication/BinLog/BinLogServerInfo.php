@@ -92,6 +92,16 @@ readonly class BinLogServerInfo
         return new self($protocolVersion, $serverVersion, $connectionId, $salt, $characterSet, BinLogAuthPluginMode::make($authPlugin), self::parseVersion($serverVersion), self::parseRevision($version));
     }
 
+    /**
+     * MySQL 8.4 removed the old master/slave statements and variables. MariaDB never adopted the renaming,
+     * so its "10.x"/"11.x" version string must not be compared against the MySQL version line.
+     * Compared with "8.4", not "8.4.0": version_compare() puts "8.4.0-commercial" before "8.4.0".
+     */
+    public static function isMySql84OrNewer(string $version): bool
+    {
+        return !str_contains($version, self::MYSQL_VERSION_MARIADB) && version_compare($version, '8.4', '>=');
+    }
+
     public function isMariaDb(): bool
     {
         return $this->versionName === self::MYSQL_VERSION_MARIADB;

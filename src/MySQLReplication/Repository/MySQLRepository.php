@@ -7,6 +7,7 @@ namespace MySQLReplication\Repository;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception;
 use MySQLReplication\BinLog\BinLogException;
+use MySQLReplication\BinLog\BinLogServerInfo;
 use MySQLReplication\Exception\MySQLReplicationException;
 
 class MySQLRepository implements RepositoryInterface, PingableConnection
@@ -115,7 +116,7 @@ class MySQLRepository implements RepositoryInterface, PingableConnection
     {
         $query = 'SHOW MASTER STATUS';
 
-        if (str_starts_with($this->getVersion(), '8.4')) {
+        if (BinLogServerInfo::isMySql84OrNewer($this->getVersion())) {
             $query = 'SHOW BINARY LOG STATUS';
         }
 
