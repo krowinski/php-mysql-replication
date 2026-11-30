@@ -12,6 +12,9 @@ class Socket implements SocketInterface
     /** The largest timeout a timeval's seconds field holds on every platform. */
     private const MAX_TIMEOUT_SECONDS = 2147483647.0;
 
+    /** PHP converts the timeval to whole milliseconds on Windows, where a smaller value becomes 0: wait forever. */
+    private const MIN_TIMEOUT_MICROSECONDS = 1000;
+
     private NativeSocket $socket;
 
     /**
@@ -28,9 +31,11 @@ class Socket implements SocketInterface
 
     /**
      * @param float $timeoutSeconds How long connect, a read or a write may wait without any progress; 0 waits
-     *                              forever. A replication source sends an event or a heartbeat at least once
-     *                              per heartbeat period, so a timeout of several periods turns a silently
-     *                              dropped connection into a SocketException. A read fails after one timeout
+     *                              forever. The smallest timeout is 1 ms. With heartbeatPeriod set, a replication
+     *                              source sends an event or a heartbeat at least once per period, so a
+     *                              timeout of several periods turns a silently dropped connection into a
+     *                              SocketException. Without heartbeats (heartbeatPeriod is 0 by default) an
+     *                              idle stream also times out. A read fails after one timeout
      *                              without any new byte; a packet already partly received gets at most one
      *                              more timeout before it fails (so at most two timeouts after its last byte).
      *                              Signals that interrupt a call do not extend the timeout.
@@ -124,7 +129,7 @@ class Socket implements SocketInterface
                 if ($code === SOCKET_EINTR && $this->shortenTimeoutAfterInterrupt(SO_SNDTIMEO, $idleSince)) {
                     continue;
                 }
-                if ($code === SOCKET_EINTR || $this->isTimeout($code)) {
+                if ($code === SOCKET_EINTR || $this->isTransferTimeout($code)) {
                     throw new SocketException(sprintf(SocketException::SOCKET_WRITE_TIMEOUT_MESSAGE, $written, $length, $this->timeoutSeconds), SocketException::SOCKET_WRITE_TIMEOUT_CODE);
                 }
 
@@ -159,7 +164,7 @@ class Socket implements SocketInterface
                 $code = $this->getSocketErrorCode();
                 $interrupted = $code === SOCKET_EINTR;
                 if (!$interrupted || !$this->shortenTimeoutAfterInterrupt(SO_RCVTIMEO, $idleSince)) {
-                    if ($interrupted || $this->isTimeout($code)) {
+                    if ($interrupted || $this->isTransferTimeout($code)) {
                         throw new SocketException(sprintf(SocketException::SOCKET_READ_TIMEOUT_MESSAGE, $this->timeoutSeconds, strlen($data), $length), SocketException::SOCKET_READ_TIMEOUT_CODE);
                     }
 
@@ -244,6 +249,16 @@ class Socket implements SocketInterface
     }
 
     /**
+     * Winsock reports an expired SO_RCVTIMEO or SO_SNDTIMEO as WSAETIMEDOUT. Elsewhere ETIMEDOUT is the kernel
+     * giving up on the connection (keepalive or retransmissions), which keeps its own error code.
+     */
+    private function isTransferTimeout(int $code, string $osFamily = PHP_OS_FAMILY): bool
+    {
+        return $this->isTimeout($code)
+            || ($this->timeoutSeconds > 0.0 && $osFamily === 'Windows' && $code === SOCKET_ETIMEDOUT);
+    }
+
+    /**
      * @return array{sec: int, usec: int}
      */
     private function timeval(float $timeoutSeconds): array
@@ -256,9 +271,8 @@ class Socket implements SocketInterface
             $microseconds -= 1_000_000;
         }
 
-        // An all-zero timeval would mean "wait forever".
-        if ($seconds === 0 && $microseconds === 0) {
-            $microseconds = 1;
+        if ($seconds === 0 && $microseconds < self::MIN_TIMEOUT_MICROSECONDS) {
+            $microseconds = self::MIN_TIMEOUT_MICROSECONDS;
         }
 
         return [

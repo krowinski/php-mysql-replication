@@ -13,6 +13,7 @@ use MySQLReplication\Socket\SocketException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use RuntimeException;
 
 /**
@@ -359,6 +360,48 @@ class SocketTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
 
         new Socket($timeout);
+    }
+
+    /**
+     * @return iterable<string, array{float, array{sec: int, usec: int}}>
+     */
+    public static function timevals(): iterable
+    {
+        yield 'below one microsecond' => [0.0000001, ['sec' => 0, 'usec' => 1000]];
+        yield 'below one millisecond' => [0.000999, ['sec' => 0, 'usec' => 1000]];
+        yield 'one millisecond' => [0.001, ['sec' => 0, 'usec' => 1000]];
+        yield 'above one millisecond' => [0.0015, ['sec' => 0, 'usec' => 1500]];
+        yield 'whole seconds' => [30.0, ['sec' => 30, 'usec' => 0]];
+        yield 'rounded up to a second' => [0.9999999, ['sec' => 1, 'usec' => 0]];
+    }
+
+    /**
+     * @param array{sec: int, usec: int} $expected
+     */
+    #[DataProvider('timevals')]
+    public function testShouldNeverSetATimeoutBelowOneMillisecond(float $timeout, array $expected): void
+    {
+        self::assertSame($expected, (new ReflectionMethod(Socket::class, 'timeval'))->invoke(new Socket(), $timeout));
+    }
+
+    /**
+     * The constants are named, not used: providers also run where the sockets extension is missing.
+     *
+     * @return iterable<string, array{float, string, string, bool}>
+     */
+    public static function transferErrors(): iterable
+    {
+        yield 'EAGAIN on Linux' => [30.0, 'SOCKET_EAGAIN', 'Linux', true];
+        yield 'ETIMEDOUT on Linux' => [30.0, 'SOCKET_ETIMEDOUT', 'Linux', false];
+        yield 'ETIMEDOUT on Windows' => [30.0, 'SOCKET_ETIMEDOUT', 'Windows', true];
+        yield 'ETIMEDOUT on Windows without a timeout' => [0.0, 'SOCKET_ETIMEDOUT', 'Windows', false];
+        yield 'ECONNRESET on Windows' => [30.0, 'SOCKET_ECONNRESET', 'Windows', false];
+    }
+
+    #[DataProvider('transferErrors')]
+    public function testShouldTreatEtimedoutAsATimeoutOnlyOnWindows(float $timeout, string $constant, string $osFamily, bool $expected): void
+    {
+        self::assertSame($expected, (new ReflectionMethod(Socket::class, 'isTransferTimeout'))->invoke(new Socket($timeout), constant($constant), $osFamily));
     }
 
     public function testShouldKeepNoTimeoutForASubclassThatDoesNotCallTheParentConstructor(): void

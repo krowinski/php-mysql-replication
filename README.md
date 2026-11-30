@@ -120,6 +120,23 @@ Use `ConfigBuilder` or `ConfigFactory` to create configuration.
 | `semiSync` | opt in to semi-sync replication. If the master doesn't have `rpl_semi_sync_master_enabled`/`rpl_semi_sync_source_enabled` = `ON`, this is silently ignored and the connection falls back to async replication (default `false`) |
 | `useTableMapMetadata` | read column names/unsigned flags/ENUM-SET literals/primary key from the `TABLE_MAP_EVENT`'s optional metadata (requires `binlog_row_metadata=FULL` on the server), avoiding an `information_schema` query per table. Falls back to `information_schema` when that metadata isn't present. Set to `false` to always use `information_schema`, e.g. if you need `COLLATION_NAME`/`CHARACTER_SET_NAME`/`COLUMN_COMMENT` (default `true`) |
 
+### Read timeout
+
+By default the socket waits forever. Pass a `Socket` with a timeout (in seconds) to get a `SocketException` when a connection stops responding:
+
+```php
+$binLogStream = new MySQLReplicationFactory(
+    (new ConfigBuilder())
+        // ...
+        ->withHeartbeatPeriod(10)
+        ->build(),
+    socket: new Socket(30.0)
+);
+```
+
+> Always set `heartbeatPeriod` together with a socket timeout, and keep the timeout a few times longer than the period.
+> `heartbeatPeriod` is `0` by default, so this library doesn't ask the server for heartbeats, and an idle stream can time out even though the connection is fine.
+
 ## 💡 Examples
 
 All examples are available in the [examples directory](https://github.com/krowinski/php-mysql-replication/tree/master/example).
