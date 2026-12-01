@@ -51,7 +51,7 @@ class EventInfoTest extends TestCase
         self::assertSame(77, $eventInfo->getSizeNoHeader());
     }
 
-    public function testShouldUpdateBinLogPositionWhenPosIsPositive(): void
+    public function testShouldNotMoveTheCheckpoint(): void
     {
         $binLogCurrent = new BinLogCurrent();
         $binLogCurrent->setBinFileName('binlog.001');
@@ -59,18 +59,7 @@ class EventInfoTest extends TestCase
 
         new EventInfo(1620000000, ConstEventType::QUERY_EVENT->value, 1, 100, '500', 0, false, $binLogCurrent);
 
-        self::assertSame('500', $binLogCurrent->getBinLogPosition());
-    }
-
-    public function testShouldNotUpdateBinLogPositionWhenPosIsZero(): void
-    {
-        $binLogCurrent = new BinLogCurrent();
-        $binLogCurrent->setBinFileName('binlog.001');
-        $binLogCurrent->setBinLogPosition('100');
-
-        new EventInfo(1620000000, ConstEventType::QUERY_EVENT->value, 1, 100, '0', 0, false, $binLogCurrent);
-
-        self::assertSame('100', $binLogCurrent->getBinLogPosition());
+        self::assertSame('0', $binLogCurrent->getBinLogPosition());
     }
 
     public function testShouldImplementJsonSerializable(): void

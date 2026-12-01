@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Change (breaking): PHP 8.3 is the minimum, 8.2 is no longer supported
+- Fix: the first query on a control connection the server had dropped no longer stops the stream; it is repeated on a new connection
+- Fix: semi-sync acknowledgements did not reach MySQL 9.7 and 26.x: the replica now also announces itself as `@rpl_semi_sync_replica`
+- Fix (breaking): numbers inside JSON columns are JSON numbers again. A document that is one number, and numbers not inlined in an array or object, came out as strings (`"100000"`, `"1.5"`, `"null"` for a null document). Doubles keep full precision. `DECIMAL` values stay strings
+- Fix: object keys and control characters in JSON strings are escaped, so the output is always valid JSON
+- New: compressed transactions (`binlog_transaction_compression`) are decoded when `ext-zstd` is installed
+- New: partial JSON updates (`binlog_row_value_options=PARTIAL_JSON`) arrive as `PartialUpdateRowsDTO`, an update whose edited columns hold a `PartialJsonUpdate`
+- New: TLS for both connections (`ssl`, `sslVerify`, `sslCa`, client certificate), full `caching_sha2_password` authentication over TLS or a Unix socket
+- New: Unix sockets (`host` as `unix:///path`) and IPv6
+- Change (breaking): the transport uses PHP streams. A failed read no longer carries the socket `errno` as the exception code, and a partly received packet no longer gets a second read timeout. `ext-sockets` is optional
+- Change (breaking): `BinLogSocketConnect` no longer swallows the first event of the stream, so every connection now starts with a `ROTATE` event
+- Change (breaking): events whose row changes cannot be decoded now throw `UndecodableEventException` instead of being dropped: partial JSON updates, compressed transactions, MariaDB compressed events and rows without a table map. `skipUndecodableEvents` skips them with a warning
+- Fix: `DECIMAL`, date and time values inside JSON no longer throw "Unknown JSON type: 15"
+- Change (breaking): on MariaDB the replica always announces `@mariadb_slave_capability = 4`. A stream started from file and position now gets MariaDB GTID events instead of `BEGIN` queries
+- Change (breaking): `getMariaDbGtid()` returns `domain-server-sequence` for every domain instead of the last sequence number, and stays empty when the stream was started from file and position
+- Fix: on MariaDB an XA transaction broke a stream started from file and position
+- Change (breaking): `BinLogCurrent` is now a checkpoint that moves only when a transaction or DDL statement ends, instead of after every event. Resuming from the middle of a transaction could silently skip its rows
+- Change (breaking): `getGtid()` returns the whole executed GTID set instead of the last transaction, and stays empty when the stream was started from file and position
+- Change (breaking): `BinLogSocketConnect::sendSemiSyncAck()` takes the position to acknowledge
+- Fix: starting from a GTID set with several intervals for one UUID sent a wrong data length
+- Fix: a GTID set with several UUIDs, as MySQL formats `gtid_executed`, was rejected
 - Change: `TIME(n)` and `TIMESTAMP(n)` fractions always have six digits, so a zero fraction is now `.000000` instead of `.0` and `.012` is now `.012000` instead of `.12000` (#162)
 - Change: `TIME` values can be negative or over 24 hours, e.g. `-01:02:03` and `30:00:00` instead of `01:02:03` and `06:00:00` (#162)
 

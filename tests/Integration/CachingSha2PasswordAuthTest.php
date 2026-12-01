@@ -17,7 +17,7 @@ class CachingSha2PasswordAuthTest extends BaseCase
      * password already in the server auth cache (the test harness logs in as
      * root before the suite runs), the binlog handshake takes the fast-auth
      * path: the server sends an AuthMoreData packet (status byte 0x01) carrying
-     * fast_auth_success (0x03), then the OK packet. switchAuth() must drain both
+     * fast_auth_success (0x03), then the OK packet. authenticate() must drain both
      * packets; without that drain every later getResponse() is offset by two
      * packets and the first read crashes in Event::consume(). BaseCase::setUp()
      * already completes that handshake, so reaching this test proves the drain
@@ -26,7 +26,7 @@ class CachingSha2PasswordAuthTest extends BaseCase
     public function testBinlogHandshakeOverCachingSha2Password(): void
     {
         if ($this->checkForVersion(8.0)) {
-            self::markTestSkipped('caching_sha2_password and switchAuth() apply to MySQL 8+ only');
+            self::markTestSkipped('caching_sha2_password and authenticate() apply to MySQL 8+ only');
         }
 
         self::assertGreaterThanOrEqual(8.0, $this->mySQLReplicationFactory->getServerInfo() ->versionRevision);

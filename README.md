@@ -21,10 +21,12 @@ Based on the great work of https://github.com/noplay/python-mysql-replication an
 ## 📖 Table of contents
 
 - [Installation](#-installation)
+- [Requirements](#-requirements)
 - [Compatibility](#-compatibility-based-on-integration-tests)
 - [MySQL server settings](#-mysql-server-settings)
 - [Configuration](#-configuration)
 - [Examples](#-examples)
+- [Development](#-development)
 - [Benchmarks](#-benchmarks)
 - [Similar projects](#-similar-projects)
 - [FAQ](#-faq)
@@ -45,25 +47,34 @@ git clone https://github.com/krowinski/php-mysql-replication.git
 composer install -o
 ```
 
+## 📦 Requirements
+
+- PHP 8.3 or newer, with `ext-bcmath` and `ext-json`
+- Optional: `ext-openssl` for [TLS](#connecting), `ext-zstd` to read [compressed transactions](#what-the-server-may-log), `ext-sockets` to enable TCP keepalive on the replication connection
+
 ## ✅ Compatibility (based on integration tests)
+
+The CI runs the whole test suite on every combination of:
 
 **PHP**
 
-- php 8.2
 - php 8.3
 - php 8.4
 - php 8.5
+- php 8.6
 
-**MySQL**
+**MySQL / MariaDB**
 
-- mysql 5.5
-- mysql 5.6
 - mysql 5.7
 - mysql 8.0 (`mysql_native_password` and `caching_sha2_password` supported)
-- mariadb 5.5
-- mariadb 10.0
-- mariadb 10.1
+- mysql 8.4
+- mysql 9.7
+- mysql 26.10
+- mariadb 10.6
+- mariadb 11.4
 - probably percona versions as it's based on native mysql
+
+Older servers (mysql 5.5/5.6, mariadb 5.5–10.1) are no longer tested.
 
 ## ⚙️ MySQL server settings
 
@@ -76,6 +87,12 @@ log_bin          = /var/log/mysql/mysql-bin.log
 expire_logs_days = 10
 max_binlog_size  = 100M
 binlog-format    = row # Very important if you want to receive write, update and delete row events
+binlog_row_image = full # The default; with minimal, rows arrive with missing columns set to null
+
+# Optional
+binlog_row_metadata = full # MySQL 8.0.1+: column names come with the binlog, no information_schema query per table
+gtid_mode           = on   # Needed to start from a GTID set or with gtidAutoPosition
+enforce_gtid_consistency = on
 ```
 
 MySQL replication events explained: https://dev.mysql.com/doc/internals/en/event-meanings.html
@@ -90,12 +107,12 @@ GRANT SELECT ON `dbName`.* TO 'user'@'host';
 
 ## 🔧 Configuration
 
-Use `ConfigBuilder` or `ConfigFactory` to create configuration.
+Use `ConfigBuilder` to create configuration.
 
 | Option | Description |
 |---|---|
 | `user` | your mysql user (**mandatory**) |
-| `ip` / `host` | your mysql host/ip (**mandatory**) |
+| `ip` / `host` | your mysql host name, IPv4/IPv6 address or `unix:///path/to/mysqld.sock` (**mandatory**) |
 | `password` | your mysql password (**mandatory**) |
 | `port` | your mysql host port (default `3306`) |
 | `charset` | db connection charset (default `utf8`) |
@@ -117,8 +134,54 @@ Use `ConfigBuilder` or `ConfigFactory` to create configuration.
 | `heartbeatPeriod` | interval in seconds between replication heartbeats. Whenever the master's binary log is updated with an event, the waiting period for the next heartbeat is reset. Range `0`–`4294967` seconds with millisecond resolution (smallest nonzero value `0.001`). Heartbeats are sent by the master only if there are no unsent events in the binary log for longer than this interval |
 | `slaveUuid` | sets slave uuid for identification (default `0015d2b6-8a06-4e5e-8c07-206ef3fbd274`) |
 | `gtidAutoPosition` | enables GTID auto positioning, letting the master decide where to start streaming from based on the GTID set already processed (default `false`) |
+| `skipUndecodableEvents` | continue past events whose row changes cannot be decoded (partial JSON updates, compressed transactions, MariaDB compressed events, rows without a table map), losing those changes and logging a warning. By default such an event throws `UndecodableEventException` (default `false`) |
+| `ssl` | encrypt both connections (replication stream and queries); the server certificate and host name are verified (default `false`). Needs `ext-openssl` |
+| `sslVerify` | set to `false` to accept any certificate: traffic is encrypted, the server is not authenticated (default `true`) |
+| `sslCa` | path to the certificate authority that signed the server certificate |
+| `sslClientCertificate` | client certificate and key paths (`withSslClientCertificate($cert, $key)`) |
 | `semiSync` | opt in to semi-sync replication. If the master doesn't have `rpl_semi_sync_master_enabled`/`rpl_semi_sync_source_enabled` = `ON`, this is silently ignored and the connection falls back to async replication (default `false`) |
 | `useTableMapMetadata` | read column names/unsigned flags/ENUM-SET literals/primary key from the `TABLE_MAP_EVENT`'s optional metadata (requires `binlog_row_metadata=FULL` on the server), avoiding an `information_schema` query per table. Falls back to `information_schema` when that metadata isn't present. Set to `false` to always use `information_schema`, e.g. if you need `COLLATION_NAME`/`CHARACTER_SET_NAME`/`COLUMN_COMMENT` (default `true`) |
+
+### Resuming
+
+`$event->getEventInfo()->binLogCurrent` (also `getBinLogCurrent()` on the factory) is the **checkpoint**: the place you can restart from without losing changes. It moves only when a transaction or a DDL statement ends, so delivery is *at-least-once*: after a crash the unfinished transaction arrives again.
+
+- File and position: save `getBinFileName()` and `getBinLogPosition()`, restart with `binLogFileName` and `binLogPosition`.
+- MariaDB GTID: if you started with `mariaDbGtid` or `gtidAutoPosition`, `getMariaDbGtid()` holds one `domain-server-sequence` per domain; restart with `mariaDbGtid`. It stays empty when you started from file and position. MariaDB sends no `BEGIN` query: a transaction starts with its GTID event.
+- MySQL GTID: if you started with `gtid` or `gtidAutoPosition`, `getGtid()` holds the whole executed set; restart with `gtid`. It stays empty when you started from file and position.
+
+The position of a single event is `$event->getEventInfo()->pos`. Do not resume from it. See [example/resuming.php](example/resuming.php).
+
+### Connecting
+
+`host` takes a name, an IPv4 or IPv6 address, or `unix:///var/run/mysqld/mysqld.sock`.
+
+A `caching_sha2_password` account that is not yet in the server's authentication cache needs `ssl` or a Unix socket, so the password is never sent in the clear.
+
+TLS covers both connections, the replication stream and the one used for queries, and never falls back to plain text:
+
+```php
+$config = (new ConfigBuilder())
+    // ...
+    ->withSsl()
+    ->withSslCa('/etc/ssl/mysql-ca.pem') // omit to use the system certificate authorities
+    ->build();
+```
+
+### JSON columns
+
+A MySQL `JSON` column arrives as JSON text. Pass `JSON_BIGINT_AS_STRING` when decoding it, otherwise PHP turns an integer too large for `int` (e.g. `18446744073709551615`) into a float and loses digits:
+
+```php
+$document = json_decode($row['column'], true, 512, JSON_BIGINT_AS_STRING | JSON_THROW_ON_ERROR);
+```
+
+`DECIMAL` values inside a document are strings, to keep their precision. The same applies to the values of a `PartialJsonUpdate`.
+
+### What the server may log
+
+- **Compressed transactions** (`binlog_transaction_compression`) need `ext-zstd`. Their events arrive like any others.
+- **Partial JSON updates** (`binlog_row_value_options=PARTIAL_JSON`) arrive in `onUpdate` as `PartialUpdateRowsDTO`. In the "after" image an edited column holds a `PartialJsonUpdate`: a list of operation, path and value.
 
 ### Read timeout
 
@@ -331,9 +394,33 @@ Memory usage 2.77 MB
 
 </details>
 
+## 🛠 Development
+
+The tests run in the `php` service of `docker-compose.yml`, so no local PHP is needed:
+
+```sh
+docker compose run --rm --no-deps php composer install
+docker compose run --rm --no-deps php vendor/bin/phpunit --testsuite "Unit Suite"
+```
+
+The integration tests need a server:
+
+```sh
+docker compose up -d replication-test-mysql replication-test-mariadb
+
+docker compose run --rm php vendor/bin/phpunit                                                    # MySQL
+docker compose run --rm --no-deps -e DB_HOST=replication-test-mariadb php vendor/bin/phpunit      # MariaDB
+```
+
+Code coverage (it differs per server, as each skips what the other covers):
+
+```sh
+docker compose run --rm php php -d pcov.enabled=1 vendor/bin/phpunit --coverage-text
+```
+
 ## 📊 Benchmarks
 
-Tested on VM:
+Measured in 2017 and not repeated since. Tested on VM:
 
 ```
 Debian 8.7
@@ -442,4 +529,18 @@ Set `log_slave_updates=on` in `my.cnf` to fix this (#71)(#66).
 <br>
 
 The default MySQL setting generates one big blob stream, which requires more RAM/CPU. You can change this to a smaller stream using the [`binlog_row_event_max_size`](https://dev.mysql.com/doc/refman/8.0/en/replication-options-binary-log.html#sysvar_binlog_row_event_max_size) variable to split into smaller chunks.
+</details>
+
+<details>
+<summary><b>10. <code>UndecodableEventException</code> stops my script</b></summary>
+<br>
+
+The binlog holds row changes this library cannot turn into data: a compressed transaction without `ext-zstd`, MariaDB compressed events (`log_bin_compress`), or rows of a table whose `TABLE_MAP` event was never seen (e.g. you resumed from a position you saved yourself in the middle of a transaction). Stopping is deliberate, since carrying on would silently lose changes. Install `ext-zstd`, resume from the [checkpoint](#resuming), or set `skipUndecodableEvents` to accept the loss.
+</details>
+
+<details>
+<summary><b>11. I handle <code>onUpdate</code> and a JSON column arrives as an object</b></summary>
+<br>
+
+With `binlog_row_value_options=PARTIAL_JSON` the server logs only the edits made to a JSON document. The event still arrives in `onUpdate` (as `PartialUpdateRowsDTO`), but an edited column of the "after" image holds a `PartialJsonUpdate` instead of the document. Leave `binlog_row_value_options` empty on the server if you need the whole document.
 </details>

@@ -24,9 +24,6 @@ class EventInfo implements JsonSerializable
         public readonly bool $checkSum,
         public readonly BinLogCurrent $binLogCurrent
     ) {
-        if ($pos > 0) {
-            $this->binLogCurrent->setBinLogPosition($pos);
-        }
         $this->sizeNoHeader = $this->dateTime = null;
         $this->typeName = ConstEventType::tryFrom($this->type)?->name;
     }

@@ -23,6 +23,9 @@ services:
       - MYSQL_DATABASE=mysqlreplication_test
     ports:
       - "3399:3306/tcp"
+    volumes:
+      # the Unix socket, shared with the php service for the transport tests
+      - mysql-socket:/var/run/mysqld
     restart: unless-stopped
 
   replication-test-mariadb:
@@ -72,6 +75,35 @@ services:
       - "3401:3306/tcp"
     restart: unless-stopped
 
+  # PHP + Composer for running the tests without a local PHP install:
+  #   docker compose run --rm --no-deps php composer install
+  #   docker compose run --rm --no-deps php vendor/bin/phpunit --testsuite "Unit Suite"
+  php:
+    profiles: ["php"]
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM php:8.4-cli
+        RUN apt-get update && apt-get install -y --no-install-recommends unzip && rm -rf /var/lib/apt/lists/*
+        RUN docker-php-ext-install bcmath sockets pdo_mysql
+        RUN pecl install zstd && docker-php-ext-enable zstd
+        RUN docker-php-ext-install pcntl
+        # coverage: docker compose run --rm php php -d pcov.enabled=1 vendor/bin/phpunit --coverage-text
+        RUN pecl install pcov && docker-php-ext-enable pcov && echo 'pcov.enabled=0' > /usr/local/etc/php/conf.d/zz-pcov.ini
+        COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+    depends_on:
+      - replication-test-mysql
+    volumes:
+      - .:/app
+      - mysql-socket:/var/run/mysqld
+    working_dir: /app
+    environment:
+      - DB_HOST=replication-test-mysql
+      - DB_PORT=3306
+      - DB_USER=root
+      - DB_PASSWORD=root
+      - DB_SOCKET=/var/run/mysqld/mysqld.sock
+
   tests-big-endian:
     container_name: php-s390x-tests
     image: php:8.4-cli
@@ -88,3 +120,6 @@ services:
       - DB_USER=root
       - DB_PASSWORD=root
     command: sh -c "docker-php-ext-install bcmath sockets pdo_mysql >/dev/null && php vendor/bin/phpunit"
+
+volumes:
+  mysql-socket:

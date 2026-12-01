@@ -12,15 +12,19 @@
   ],
   "type": "library",
   "require": {
-    "php": ">=8.2",
+    "php": ">=8.3",
     "ext-bcmath": "*",
     "ext-json": "*",
-    "ext-sockets": "*",
     "doctrine/collections": "^2.1",
     "doctrine/dbal": "^4.0",
     "psr/log": "^3.0",
     "psr/simple-cache": "^3.0",
     "symfony/event-dispatcher": "^6.0|^7.0|^8.0"
+  },
+  "suggest": {
+    "ext-openssl": "Needed for TLS connections",
+    "ext-sockets": "Enables TCP keepalive on the replication connection",
+    "ext-zstd": "Needed to read transactions compressed with binlog_transaction_compression"
   },
   "require-dev": {
     "kubawerlos/php-cs-fixer-custom-fixers": "^3.19",

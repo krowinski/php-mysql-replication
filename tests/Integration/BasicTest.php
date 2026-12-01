@@ -138,9 +138,7 @@ class BasicTest extends BaseCase
         $this->configBuilder->withUseTableMapMetadata(false);
         $this->connect();
 
-        if ($this->mySQLReplicationFactory?->getServerInfo()->versionRevision >= 8 && $this->mySQLReplicationFactory?->getServerInfo()->isGeneric()) {
-            self::assertInstanceOf(RotateDTO::class, $this->getEvent());
-        }
+        self::assertInstanceOf(RotateDTO::class, $this->getEvent());
         self::assertInstanceOf(FormatDescriptionEventDTO::class, $this->getEvent());
         self::assertInstanceOf(QueryDTO::class, $this->getEvent());
         self::assertInstanceOf(QueryDTO::class, $this->getEvent());
@@ -357,8 +355,11 @@ class BasicTest extends BaseCase
 
         $event = $this->getEvent();
         self::assertSame('CREATE TABLE test_truncate_column (id INTEGER(11), data VARCHAR(50))', $event->query);
-        $event = $this->getEvent();
-        self::assertSame('BEGIN', $event->query);
+        // MariaDB opens the transaction with a GTID event, not with a BEGIN query
+        if (!$this->mySQLReplicationFactory?->getServerInfo()->isMariaDb()) {
+            $event = $this->getEvent();
+            self::assertSame('BEGIN', $event->query);
+        }
         $event = $this->getEvent();
         self::assertSame('TRUNCATE TABLE test_truncate_column', $event->query);
     }
@@ -493,9 +494,7 @@ class BasicTest extends BaseCase
         $this->connection->executeStatement('USE ' . $this->database);
         $this->connection->executeStatement('SET SESSION sql_mode = \'\';');
 
-        if ($this->mySQLReplicationFactory->getServerInfo()->versionRevision >= 8 && $this->mySQLReplicationFactory->getServerInfo()->isGeneric()) {
-            self::assertInstanceOf(RotateDTO::class, $this->getEvent());
-        }
+        self::assertInstanceOf(RotateDTO::class, $this->getEvent());
 
         self::assertInstanceOf(FormatDescriptionEventDTO::class, $this->getEvent());
         self::assertInstanceOf(QueryDTO::class, $this->getEvent());

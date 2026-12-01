@@ -21,6 +21,10 @@ class SocketException extends MySQLReplicationException
     public const SOCKET_WRITE_TIMEOUT_CODE = 1002;
     public const SOCKET_CONNECT_TIMEOUT_MESSAGE = 'Unable to connect within the timeout of %s s (errno %d).';
     public const SOCKET_CONNECT_TIMEOUT_CODE = 1003;
+    /** @deprecated no longer thrown since the transport uses PHP streams */
     public const SOCKET_UNABLE_TO_SET_TIMEOUT_MESSAGE = 'Unable to set the socket timeout: ';
+    /** @deprecated no longer thrown since the transport uses PHP streams */
     public const SOCKET_UNABLE_TO_SET_TIMEOUT_CODE = 1004;
+    public const SOCKET_TLS_FAILED_MESSAGE = 'TLS handshake failed: ';
+    public const SOCKET_TLS_FAILED_CODE = 1005;
 }

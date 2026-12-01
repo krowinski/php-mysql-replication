@@ -7,16 +7,19 @@ namespace MySQLReplication\Event\RowEvent;
 use DateTime;
 use Exception;
 use MySQLReplication\BinaryDataReader\BinaryDataReader;
+use MySQLReplication\BinaryDataReader\DecimalDecoder;
 use MySQLReplication\BinLog\BinLogServerInfo;
 use MySQLReplication\Config\Config;
 use MySQLReplication\Definitions\ConstEventType;
 use MySQLReplication\Definitions\ConstFieldType;
 use MySQLReplication\Event\DTO\DeleteRowsDTO;
+use MySQLReplication\Event\DTO\PartialUpdateRowsDTO;
 use MySQLReplication\Event\DTO\TableMapDTO;
 use MySQLReplication\Event\DTO\UpdateRowsDTO;
 use MySQLReplication\Event\DTO\WriteRowsDTO;
 use MySQLReplication\Event\EventCommon;
 use MySQLReplication\Event\EventInfo;
+use MySQLReplication\Event\UndecodableEventException;
 use MySQLReplication\Exception\MySQLReplicationException;
 use MySQLReplication\JsonBinaryDecoder\JsonBinaryDecoderService;
 use MySQLReplication\Repository\RepositoryInterface;
@@ -25,11 +28,6 @@ use RuntimeException;
 
 class RowEvent extends EventCommon
 {
-    /**
-     * Read MySQL's new decimal format introduced in MySQL 5
-     * https://dev.mysql.com/doc/refman/5.6/en/precision-math-decimal-characteristics.html
-     */
-    private const DECIMAL_COMPRESSED_BYTES = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
     private static array $bitCountInByte = [
         0,
         1,
@@ -300,7 +298,8 @@ class RowEvent extends EventCommon
         private readonly TableMapCache $tableMapCache,
         private readonly Config $config,
         protected BinLogServerInfo $binLogServerInfo,
-        private readonly LoggerInterface $logger
+        private readonly LoggerInterface $logger,
+        private readonly FilteredTables $filteredTables = new FilteredTables()
     ) {
         parent::__construct($eventInfo, $binaryDataReader, $binLogServerInfo);
 
@@ -321,6 +320,8 @@ class RowEvent extends EventCommon
         $data['schema_name'] = $this->binaryDataReader->read($data['schema_length']);
 
         if ($this->config->checkDataBasesOnly($data['schema_name']) || $this->config->checkDataBasesIgnore($data['schema_name'])) {
+            $this->filteredTables->add($data['table_id']);
+
             return null;
         }
 
@@ -329,6 +330,8 @@ class RowEvent extends EventCommon
         $data['table_name'] = $this->binaryDataReader->read($data['table_length']);
 
         if ($this->config->checkTablesOnly($data['table_name']) || $this->config->checkTablesIgnore($data['table_name'])) {
+            $this->filteredTables->add($data['table_id']);
+
             return null;
         }
 
@@ -388,19 +391,56 @@ class RowEvent extends EventCommon
             return null;
         }
 
+        $values = $this->getUpdateValues();
+
+        return new UpdateRowsDTO($this->eventInfo, $this->currentTableMap, count($values), $values);
+    }
+
+    public function makePartialUpdateRowsDTO(): ?PartialUpdateRowsDTO
+    {
+        $this->currentTableMap = $this->findTableMap();
+        if ($this->currentTableMap === null) {
+            return null;
+        }
+
+        $jsonColumns = 0;
+        foreach ($this->currentTableMap->columnDTOCollection as $columnDTO) {
+            $jsonColumns += (int)($columnDTO->type === ConstFieldType::JSON);
+        }
+
+        $values = $this->getUpdateValues($jsonColumns);
+
+        return new PartialUpdateRowsDTO($this->eventInfo, $this->currentTableMap, count($values), $values);
+    }
+
+    /**
+     * @param int|null $jsonColumns for a partial update: how many JSON columns the table has
+     */
+    private function getUpdateValues(?int $jsonColumns = null): array
+    {
+        if ($this->currentTableMap === null) {
+            throw new RuntimeException('Current table map is missing!');
+        }
+
         $columnsBinarySize = $this->getColumnsBinarySize($this->currentTableMap->columnsAmount);
         $beforeBinaryData = $this->binaryDataReader->read($columnsBinarySize);
         $afterBinaryData = $this->binaryDataReader->read($columnsBinarySize);
 
         $values = [];
         while (!$this->binaryDataReader->isComplete($this->eventInfo->getSizeNoHeader())) {
+            $before = $this->getColumnData($beforeBinaryData);
+            // a partial update starts the after image with the value options; bit 1: a bitmap of the JSON
+            // columns logged as edits follows
+            $partialColumns = $jsonColumns !== null && ((int)$this->binaryDataReader->readCodedBinary() & 1) === 1
+                ? $this->binaryDataReader->read($this->getColumnsBinarySize($jsonColumns))
+                : null;
             $values[] = [
-                'before' => $this->getColumnData($beforeBinaryData),
-                'after' => $this->getColumnData($afterBinaryData),
+                'before' => $before,
+                'after' => $this->getColumnData($afterBinaryData, $partialColumns),
             ];
         }
 
-        return new UpdateRowsDTO($this->eventInfo, $this->currentTableMap, count($values), $values);
+        return $values;
     }
 
     protected function findTableMap(): ?TableMap
@@ -414,6 +454,7 @@ class RowEvent extends EventCommon
                 ConstEventType::DELETE_ROWS_EVENT_V2->value,
                 ConstEventType::WRITE_ROWS_EVENT_V2->value,
                 ConstEventType::UPDATE_ROWS_EVENT_V2->value,
+                ConstEventType::PARTIAL_UPDATE_ROWS_EVENT->value,
             ],
             true
         )) {
@@ -431,9 +472,26 @@ class RowEvent extends EventCommon
             return $this->tableMapCache->get($tableId);
         }
 
-        $this->logger->debug('No table map found for table ID: ' . $tableId);
+        // 0xffffff is the dummy table id of an event that only closes a statement and carries no rows
+        if (!$this->filteredTables->has($tableId) && $tableId !== '16777215') {
+            UndecodableEventException::throwUnlessSkipped(
+                $this->config,
+                $this->logger,
+                $this->eventInfo,
+                'no table map for table id ' . $tableId
+            );
+        }
 
         return null;
+    }
+
+    /**
+     * For an event that cannot be decoded: whether its table was filtered out, so nothing wanted is lost.
+     * Reads the table id from the start of the event.
+     */
+    public function belongsToFilteredTable(): bool
+    {
+        return $this->filteredTables->has($this->binaryDataReader->readTableId());
     }
 
     protected function getValues(): array
@@ -472,7 +530,11 @@ class RowEvent extends EventCommon
         return $year === 0 ? null : 1900 + $year;
     }
 
-    protected function getColumnData(string $colsBitmap): array
+    /**
+     * @param string|null $partialColumns for a partial update: one bit per JSON column of the table, set when the
+     *                                    column holds edits instead of a document
+     */
+    protected function getColumnData(string $colsBitmap, ?string $partialColumns = null): array
     {
         if ($this->currentTableMap === null) {
             throw new RuntimeException('Current table map is missing!');
@@ -484,10 +546,16 @@ class RowEvent extends EventCommon
         // see http://dev.mysql.com/doc/internals/en/rows-event.html
         $nullBitmap = $this->binaryDataReader->read($this->getColumnsBinarySize($this->bitCount($colsBitmap)));
         $nullBitmapIndex = 0;
+        $jsonColumnIndex = -1;
 
         foreach ($this->currentTableMap->columnDTOCollection as $i => $columnDTO) {
             $name = $columnDTO->getName();
             $type = $columnDTO->type;
+            $isPartial = false;
+            if ($type === ConstFieldType::JSON) {
+                ++$jsonColumnIndex;
+                $isPartial = $partialColumns !== null && $this->bitGet($partialColumns, $jsonColumnIndex) !== 0;
+            }
 
             if ($this->bitGet($colsBitmap, $i) === 0) {
                 $values[$name] = null;
@@ -524,9 +592,11 @@ class RowEvent extends EventCommon
                     ConstFieldType::ENUM => $this->getEnum($columnDTO),
                     ConstFieldType::SET => $this->getSet($columnDTO),
                     ConstFieldType::BIT => $this->getBit($columnDTO),
-                    ConstFieldType::JSON => JsonBinaryDecoderService::makeJsonBinaryDecoder(
-                        $this->getString($columnDTO->lengthSize)
-                    )->parseToString(),
+                    ConstFieldType::JSON => $isPartial
+                        ? PartialJsonUpdate::fromBinary($this->getString($columnDTO->lengthSize))
+                        : JsonBinaryDecoderService::makeJsonBinaryDecoder(
+                            $this->getString($columnDTO->lengthSize)
+                        )->parseToString(),
                     default => throw new MySQLReplicationException('Unknown row type: ' . $type),
                 };
             }
@@ -570,53 +640,7 @@ class RowEvent extends EventCommon
 
     protected function getDecimal(ColumnDTO $columnDTO): string
     {
-        $digitsPerInteger = 9;
-        $compressedBytes = self::DECIMAL_COMPRESSED_BYTES;
-        $integral = $columnDTO->precision - $columnDTO->decimals;
-        $unCompIntegral = (int)($integral / $digitsPerInteger);
-        $unCompFractional = (int)($columnDTO->decimals / $digitsPerInteger);
-        $compIntegral = $integral - ($unCompIntegral * $digitsPerInteger);
-        $compFractional = $columnDTO->decimals - ($unCompFractional * $digitsPerInteger);
-
-        $value = $this->binaryDataReader->readUInt8();
-        if (0 !== ($value & 0x80)) {
-            $mask = 0;
-            $res = '';
-        } else {
-            $mask = -1;
-            $res = '-';
-        }
-        $this->binaryDataReader->unread(pack('C', $value ^ 0x80));
-
-        $size = $compressedBytes[$compIntegral];
-        if ($size > 0) {
-            $value = $this->binaryDataReader->readIntBeBySize($size) ^ $mask;
-            $res .= $value;
-        }
-
-        for ($i = 0; $i < $unCompIntegral; ++$i) {
-            $value = $this->binaryDataReader->readInt32Be() ^ $mask;
-            $res .= sprintf('%09d', $value);
-        }
-
-        $res .= '.';
-
-        for ($i = 0; $i < $unCompFractional; ++$i) {
-            $value = $this->binaryDataReader->readInt32Be() ^ $mask;
-            $res .= sprintf('%09d', $value);
-        }
-
-        $size = $compressedBytes[$compFractional];
-        if ($size > 0) {
-            $value = $this->binaryDataReader->readIntBeBySize($size) ^ $mask;
-            $res .= sprintf('%0' . $compFractional . 'd', $value);
-        }
-
-        if (is_numeric($res)) {
-            return bcmul($res, '1', $columnDTO->decimals);
-        }
-
-        return '0';
+        return DecimalDecoder::decode($this->binaryDataReader, $columnDTO->precision, $columnDTO->decimals);
     }
 
     protected function getDatetime(): ?string

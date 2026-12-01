@@ -139,6 +139,14 @@ class BinaryDataReader
         throw new BinaryDataReaderException('Column num ' . $c . ' not handled');
     }
 
+    /**
+     * A string prefixed with its length as a coded binary number.
+     */
+    public function readCodedBinaryString(): string
+    {
+        return $this->read((int)$this->readCodedBinary());
+    }
+
     public function readUInt16(): int
     {
         return self::unpack('v', $this->read(self::UNSIGNED_SHORT_LENGTH))[1];

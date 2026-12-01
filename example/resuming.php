@@ -41,7 +41,8 @@ class MyEventSubscribers extends EventSubscribers
 
         echo 'Memory usage ' . round(memory_get_usage() / 1048576, 2) . ' MB' . PHP_EOL;
 
-        // save event for resuming it later
+        // Save the checkpoint after the event was handled. It moves only when a transaction ends, so after
+        // a crash the unfinished transaction is delivered again (at-least-once): make your handlers idempotent.
         BinLogBootstrap::save($event->getEventInfo()->binLogCurrent);
     }
 }
@@ -68,6 +69,19 @@ class BinLogBootstrap
 
         /** @var BinLogCurrent $binLogCurrent */
         $binLogCurrent = unserialize(file_get_contents(self::getFileAndPath()));
+
+        // the executed GTID set is known only if the saved run was started with GTIDs
+        if ($binLogCurrent->getGtid() !== '') {
+            echo 'starting from GTID set:' . $binLogCurrent->getGtid() . PHP_EOL;
+
+            return $builder->withGtid($binLogCurrent->getGtid());
+        }
+
+        if ($binLogCurrent->getMariaDbGtid() !== '') {
+            echo 'starting from MariaDB GTID:' . $binLogCurrent->getMariaDbGtid() . PHP_EOL;
+
+            return $builder->withMariaDbGtid($binLogCurrent->getMariaDbGtid());
+        }
 
         echo 'starting from file:' . $binLogCurrent->getBinFileName() . ', position:' . $binLogCurrent->getBinLogPosition() . ' bin log position' . PHP_EOL;
 

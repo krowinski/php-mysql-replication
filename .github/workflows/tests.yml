@@ -21,7 +21,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
 
       - uses: shogo82148/actions-setup-mysql@v1
         with:
@@ -32,6 +32,8 @@ jobs:
             loose-binlog_rows_query_log_events=ON
             loose-binlog_annotate_row_events=ON
             log_bin=binlog
+            loose-gtid_mode=ON
+            loose-enforce_gtid_consistency=ON
           root-password: root
 
       - name: set up timezones
@@ -41,6 +43,8 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
+          # zstd: optional for the library, needed to test compressed transactions
+          extensions: zstd
           coverage: xdebug
 
       - name: Validate composer.json and composer.lock
@@ -48,7 +52,7 @@ jobs:
 
       - name: Cache Composer packages
         id: composer-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: vendor
           key: ${{ runner.os }}-${{ matrix.php }}-${{ hashFiles('**/composer.lock') }}
@@ -67,10 +71,10 @@ jobs:
     name: Unit tests (big-endian / s390x)
     steps:
       - name: Checkout
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
         with:
           platforms: s390x
 

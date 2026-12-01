@@ -20,7 +20,7 @@ class JsonBinaryDecoderFormatter
 
     public function formatValue(int|string|null|float|bool $val): void
     {
-        $this->jsonString .= '"' . self::escapeJsonString($val) . '"';
+        $this->jsonString .= self::encodeString((string)$val);
     }
 
     public function formatEndObject(): void
@@ -50,7 +50,7 @@ class JsonBinaryDecoderFormatter
 
     public function formatName(string $name): void
     {
-        $this->jsonString .= '"' . $name . '":';
+        $this->jsonString .= self::encodeString($name) . ':';
     }
 
     public function formatValueNull(): void
@@ -64,16 +64,13 @@ class JsonBinaryDecoderFormatter
     }
 
     /**
-     * Some characters need to be escaped
-     * @see http://www.json.org/
-     * @see https://stackoverflow.com/questions/1048487/phps-json-encode-does-not-escape-all-json-control-characters
+     * A quoted and escaped JSON string; characters outside ASCII stay as they are.
      */
-    private static function escapeJsonString(int|string|null|float|bool $value): string
+    private static function encodeString(string $value): string
     {
-        return str_replace(
-            ['\\', '/', '"', "\n", "\r", "\t", "\x08", "\x0c"],
-            ['\\\\', '\\/', '\\"', '\\n', '\\r', '\\t', '\\b', '\\f'],
-            (string)$value
+        return json_encode(
+            $value,
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_LINE_TERMINATORS | JSON_INVALID_UTF8_SUBSTITUTE | JSON_THROW_ON_ERROR
         );
     }
 }
