@@ -11,6 +11,8 @@ use InvalidArgumentException;
  *
  * The stream is non-blocking and every wait goes through stream_select(), so the timeout always measures the
  * time without progress, whatever interrupts the wait.
+ *
+ * Reads are silenced with "@", everything else through quietly(), which also keeps the message of a failure.
  */
 class Socket implements TlsSocketInterface
 {
@@ -146,16 +148,35 @@ class Socket implements TlsSocketInterface
         }
 
         $stream = $this->getStream();
+
+        // The common case, taken for every event of a busy stream: one read returns the whole packet. Read before
+        // waiting, as TLS may already hold decrypted bytes that select() knows nothing about.
+        // Unlike the other calls here (see quietly()), this one is silenced with "@": that suffices for an error
+        // handler that honours error_reporting(), as Laravel's and Symfony's do, and a handler of our own around
+        // every read costs more than the read.
+        $chunk = @fread($stream, min($length, self::READ_CHUNK_LENGTH));
+        if (is_string($chunk) && strlen($chunk) === $length) {
+            return $chunk;
+        }
+
+        return $this->readRemainder($stream, $length, $chunk);
+    }
+
+    /**
+     * Finishes a read whose first call returned less than the packet: the rest is still on its way, or the
+     * connection is gone.
+     *
+     * @param resource $stream
+     */
+    private function readRemainder($stream, int $length, string|false $chunk): string
+    {
         $data = '';
         $idleSince = hrtime(true);
 
         while (true) {
-            // read before waiting: TLS may already hold decrypted bytes that select() knows nothing about
-            $chunk = $this->quietly(static fn () => fread($stream, max(1, min($length - strlen($data), self::READ_CHUNK_LENGTH))));
-
             if (!is_string($chunk)) {
                 // e.g. a reset connection, for which streams report no errno
-                throw new SocketException(trim(SocketException::SOCKET_DISCONNECTED_MESSAGE . ' ' . $this->lastError), SocketException::SOCKET_DISCONNECTED_CODE);
+                throw new SocketException(SocketException::SOCKET_DISCONNECTED_MESSAGE, SocketException::SOCKET_DISCONNECTED_CODE);
             }
 
             if ($chunk !== '') {
@@ -164,16 +185,17 @@ class Socket implements TlsSocketInterface
                     return $data;
                 }
                 $idleSince = hrtime(true);
-                continue;
+            } else {
+                if (feof($stream)) {
+                    throw new SocketException(SocketException::SOCKET_DISCONNECTED_MESSAGE, SocketException::SOCKET_DISCONNECTED_CODE);
+                }
+
+                if (!$this->wait(false, $idleSince)) {
+                    throw new SocketException(sprintf(SocketException::SOCKET_READ_TIMEOUT_MESSAGE, $this->timeoutSeconds, strlen($data), $length), SocketException::SOCKET_READ_TIMEOUT_CODE);
+                }
             }
 
-            if (feof($stream)) {
-                throw new SocketException(SocketException::SOCKET_DISCONNECTED_MESSAGE, SocketException::SOCKET_DISCONNECTED_CODE);
-            }
-
-            if (!$this->wait(false, $idleSince)) {
-                throw new SocketException(sprintf(SocketException::SOCKET_READ_TIMEOUT_MESSAGE, $this->timeoutSeconds, strlen($data), $length), SocketException::SOCKET_READ_TIMEOUT_CODE);
-            }
+            $chunk = @fread($stream, max(1, min($length - strlen($data), self::READ_CHUNK_LENGTH)));
         }
     }
 
