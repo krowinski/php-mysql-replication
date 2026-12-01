@@ -10,6 +10,7 @@ use MySQLReplication\Exception\MySQLReplicationException;
 use MySQLReplication\Gtid\GtidCollection;
 use MySQLReplication\Repository\RepositoryInterface;
 use MySQLReplication\Socket\SocketInterface;
+use MySQLReplication\Socket\TlsSocketInterface;
 use Psr\Log\LoggerInterface;
 
 class BinLogSocketConnect
@@ -18,6 +19,9 @@ class BinLogSocketConnect
     private const COM_REGISTER_SLAVE = 0x15;
     private const COM_BINLOG_DUMP_GTID = 0x1e;
     private const AUTH_SWITCH_PACKET = 254;
+    private const AUTH_MORE_DATA_PACKET = 0x01;
+    private const PERFORM_FULL_AUTHENTICATION = 0x04;
+    private const CLIENT_SSL = 1 << 11;
     /**
      * @see https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_replication_semisync.html
      */
@@ -29,6 +33,8 @@ class BinLogSocketConnect
     private int $binaryDataMaxLength = 16777215;
     private bool $checkSum = false;
     private bool $semiSyncEnabled = false;
+    /** Number of the last packet read; an answer during the connection phase carries the next one. */
+    private int $lastSequence = 0;
     private BinLogCurrent $binLogCurrent;
     private BinLogServerInfo $binLogServerInfo;
 
@@ -66,6 +72,8 @@ class BinLogSocketConnect
         }
         $dataLength = BinaryDataReader::unpack('V', $header[0] . $header[1] . $header[2] . chr(0))[1];
         $isMaxDataLength = $dataLength === $this->binaryDataMaxLength;
+
+        $this->lastSequence = isset($header[3]) ? ord($header[3]) : 0;
 
         $result = $this->socket->readFromSocket($dataLength);
         if ($checkResponse === true) {
@@ -105,15 +113,15 @@ class BinLogSocketConnect
     /**
      * @see https://dev.mysql.com/doc/dev/mysql-server/latest/page_protocol_replication_semisync.html
      */
-    public function sendSemiSyncAck(): void
+    public function sendSemiSyncAck(string $binLogPosition): void
     {
         $payload = chr(self::SEMI_SYNC_INDICATOR)
-            . BinaryDataReader::pack64bit((int)$this->binLogCurrent->getBinLogPosition())
+            . BinaryDataReader::pack64bit((int)$binLogPosition)
             . $this->binLogCurrent->getBinFileName();
 
         $this->socket->writeToSocket(pack('V', strlen($payload)) . $payload);
 
-        $this->logger->debug('Semi-sync ACK sent for ' . $this->binLogCurrent->getBinFileName() . ':' . $this->binLogCurrent->getBinLogPosition());
+        $this->logger->debug('Semi-sync ACK sent for ' . $this->binLogCurrent->getBinFileName() . ':' . $binLogPosition);
     }
 
     private function isWriteSuccessful(string $data): void
@@ -135,27 +143,96 @@ class BinLogSocketConnect
     {
         $this->logger->debug('Trying to authenticate user: ' . $this->config->user . ' using ' . $authPlugin->value . ' default plugin');
 
-        $data = pack('V', self::getCapabilities());
-        $data .= pack('V', $this->binaryDataMaxLength);
-        $data .= chr(33);
-        $data .= str_repeat(chr(0), 23);
-        $data .= $this->config->user . chr(0);
-        $auth = $this->getAuthData($authPlugin, $this->binLogServerInfo->salt);
-        $data .= chr(strlen($auth) & 0xFF) . $auth;
-        $data .= $authPlugin->value . chr(0);
-        $str = pack('V', strlen($data));
-        $s = $str[0] . $str[1] . $str[2];
-        $data = $s . chr(1) . $data;
+        $capabilities = self::getCapabilities();
+        if ($this->config->ssl) {
+            $capabilities |= self::CLIENT_SSL;
+        }
+        $header = pack('V', $capabilities) . pack('V', $this->binaryDataMaxLength) . chr(33) . str_repeat(chr(0), 23);
 
-        $this->socket->writeToSocket($data);
+        if ($this->config->ssl) {
+            // SSLRequest: the start of the handshake response, after which both sides switch to TLS
+            $this->writeAuthPacket($header);
+            $this->enableTls();
+        }
+
+        $auth = $this->getAuthData($authPlugin, $this->binLogServerInfo->salt);
+        $this->writeAuthPacket(
+            $header . $this->config->user . chr(0) . chr(strlen($auth) & 0xFF) . $auth . $authPlugin->value . chr(0)
+        );
         $response = $this->getResponse();
 
-        // Check for AUTH_SWITCH_PACKET
         if (isset($response[0]) && ord($response[0]) === self::AUTH_SWITCH_PACKET) {
-            $this->switchAuth($response);
+            // skip AUTH_SWITCH_PACKET byte
+            $offset = 1;
+            $authPlugin = BinLogAuthPluginMode::make(BinaryDataReader::decodeNullLength($response, $offset));
+            $salt = BinaryDataReader::decodeNullLength($response, $offset);
+
+            $this->logger->debug('Auth switch packet received, switching to ' . $authPlugin->value);
+
+            $this->writeAuthPacket($this->getAuthData($authPlugin, $salt));
+            $response = $this->getResponse();
+        }
+
+        if ($authPlugin === BinLogAuthPluginMode::CachingSha2Password) {
+            $this->finishCachingSha2Authentication($response);
         }
 
         $this->logger->debug('User authenticated');
+    }
+
+    /**
+     * caching_sha2_password answers with AuthMoreData (0x01) before the final OK, which must be read here so that
+     * later commands each see their own response.
+     *
+     * @see https://dev.mysql.com/doc/dev/mysql-server/latest/page_caching_sha2_authentication_exchanges.html
+     */
+    private function finishCachingSha2Authentication(string $response): void
+    {
+        if (!isset($response[0]) || ord($response[0]) !== self::AUTH_MORE_DATA_PACKET) {
+            return;
+        }
+
+        if (isset($response[1]) && ord($response[1]) === self::PERFORM_FULL_AUTHENTICATION) {
+            // the password itself is sent, which is only safe over TLS or a local Unix socket
+            if (!$this->config->ssl && !$this->config->isUnixSocket()) {
+                throw new BinLogException(
+                    'caching_sha2_password full authentication required (the user is not in the server auth cache). ' .
+                    'Connect with ssl enabled or through a Unix socket.',
+                    0
+                );
+            }
+            $this->writeAuthPacket($this->config->password . chr(0));
+        }
+
+        // after fast_auth_success or the password: the final OK
+        $this->getResponse();
+    }
+
+    private function writeAuthPacket(string $payload): void
+    {
+        // the SSLRequest is followed by the handshake response without a packet from the server in between
+        $this->socket->writeToSocket(substr(pack('V', strlen($payload)), 0, 3) . chr(++$this->lastSequence) . $payload);
+    }
+
+    private function enableTls(): void
+    {
+        if (!$this->socket instanceof TlsSocketInterface) {
+            throw new BinLogException('ssl is enabled, but the socket implementation does not support TLS', 0);
+        }
+
+        $options = [
+            'verify_peer' => $this->config->sslVerify,
+            'verify_peer_name' => $this->config->sslVerify,
+            'peer_name' => trim($this->config->host, '[]'),
+        ];
+        foreach (['cafile' => $this->config->sslCa, 'local_cert' => $this->config->sslCert, 'local_pk' => $this->config->sslKey] as $name => $path) {
+            if ($path !== '') {
+                $options[$name] = $path;
+            }
+        }
+
+        $this->socket->enableTls($options);
+        $this->logger->debug('TLS enabled');
     }
 
     private function getAuthData(?BinLogAuthPluginMode $authPlugin, string $salt): string
@@ -237,13 +314,19 @@ class BinLogSocketConnect
 
         if ($this->config->semiSync) {
             if ($this->repository->isSemiSyncEnabled()) {
-                $this->executeSQL('SET @rpl_semi_sync_slave = 1');
+                // MySQL 8.4 and newer listen for the "replica" name, older servers and MariaDB for the "slave" one
+                $this->executeSQL('SET @rpl_semi_sync_slave = 1, @rpl_semi_sync_replica = 1');
                 $this->semiSyncEnabled = true;
 
                 $this->logger->debug('Semi-sync replication enabled');
             } else {
                 $this->logger->warning('Semi-sync replication requested but the master does not have it enabled ' . '(rpl_semi_sync_master_enabled/rpl_semi_sync_source_enabled is not ON) - ' . 'falling back to asynchronous replication.');
             }
+        }
+
+        // without it MariaDB treats us as an old replica: it rewrites GTID events and cannot send XA ones
+        if ($this->binLogServerInfo->isMariaDb()) {
+            $this->executeSQL('SET @mariadb_slave_capability = 4');
         }
 
         $this->registerSlave();
@@ -308,7 +391,6 @@ class BinLogSocketConnect
 
     private function setBinLogDumpMariaGtid(string $mariaDbGtid): void
     {
-        $this->executeSQL('SET @mariadb_slave_capability = 4');
         $this->executeSQL('SET @slave_connect_state = \'' . $mariaDbGtid . '\'');
         $this->executeSQL('SET @slave_gtid_strict_mode = 0');
         $this->executeSQL('SET @slave_gtid_ignore_duplicates = 0');
@@ -333,10 +415,10 @@ class BinLogSocketConnect
         $data .= pack('V', $collection->getEncodedLength());
         $data .= $collection->getEncoded();
 
+        // no response to read: what comes back is already the stream, starting with a ROTATE event
         $this->socket->writeToSocket($data);
-        $this->getResponse();
 
-        $this->binLogCurrent->setGtid($gtid);
+        $this->binLogCurrent->setGtid((string)$collection);
 
         $this->logger->debug('Set GTID to start from: ' . $gtid);
     }
@@ -365,62 +447,12 @@ class BinLogSocketConnect
         $data .= pack('V', $this->config->slaveId);
         $data .= $binFileName;
 
+        // no response to read: what comes back is already the stream, starting with a ROTATE event
         $this->socket->writeToSocket($data);
-        $this->getResponse();
 
         $this->binLogCurrent->setBinLogPosition($binFilePos);
         $this->binLogCurrent->setBinFileName($binFileName);
 
         $this->logger->debug('Set binlog to start from: ' . $binFileName . ':' . $binFilePos);
-    }
-
-    private function switchAuth(string $response): void
-    {
-        // skip AUTH_SWITCH_PACKET byte
-        $offset = 1;
-        $authPluginSwitched = BinLogAuthPluginMode::make(BinaryDataReader::decodeNullLength($response, $offset));
-        $salt = BinaryDataReader::decodeNullLength($response, $offset);
-        $auth = $this->getAuthData($authPluginSwitched, $salt);
-
-        $this->logger->debug('Auth switch packet received, switching to ' . $authPluginSwitched->value);
-
-        $this->socket->writeToSocket(pack('V', (strlen($auth)) | (3 << 24)) . $auth);
-
-        // caching_sha2_password sends an AuthMoreData packet (0x01 status byte)
-        // followed by either fast_auth_success (0x03) or perform_full_authentication
-        // (0x04). Both packets must be drained here so that subsequent setup
-        // commands (executeSQL, registerSlave, setBinLogDump) each see their own
-        // response on the wire rather than a leftover auth packet.
-        //
-        // Without this drain, every getResponse() call in getBinlogStream() is
-        // offset by 2 packets, and the final misaligned packet reaches
-        // Event::consume() where its 0x00 status byte is misread as a binlog
-        // event header, causing a TypeError on readInt32() (PHP 8 strict types)
-        // or an unpack() underflow on older PHP.
-        //
-        // See: https://dev.mysql.com/doc/dev/mysql-server/latest/page_caching_sha2_authentication_exchanges.html
-        if ($authPluginSwitched === BinLogAuthPluginMode::CachingSha2Password) {
-            $authMoreData = $this->getResponse(false);
-            if ($authMoreData !== '' && ord($authMoreData[0]) === 0x01) {
-                $marker = isset($authMoreData[1]) ? ord($authMoreData[1]) : 0x00;
-                if ($marker === 0x04) {
-                    // Server is requesting full authentication (password not yet in
-                    // server cache). Full-auth requires sending the password over a
-                    // secure channel (TLS or unix socket) which this client does not
-                    // currently implement. Surface a clear error rather than hanging.
-                    throw new BinLogException(
-                        'caching_sha2_password full authentication required ' .
-                        '(server sent perform_full_authentication 0x04). ' .
-                        'This client supports only fast-auth (the user must already ' .
-                        'be in the server auth cache, or connect via TLS/unix socket).',
-                        0
-                    );
-                }
-                // 0x03 = fast_auth_success: server now sends the final auth OK packet.
-                $this->getResponse();
-            }
-            // If the first byte was not 0x01 the server skipped AuthMoreData and
-            // sent the OK directly — nothing more to drain.
-        }
     }
 }

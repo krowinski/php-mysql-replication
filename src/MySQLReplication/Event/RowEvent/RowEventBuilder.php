@@ -16,6 +16,7 @@ class RowEventBuilder
 {
     private BinaryDataReader $binaryDataReader;
     private EventInfo $eventInfo;
+    private readonly FilteredTables $filteredTables;
 
     public function __construct(
         private readonly RepositoryInterface $repository,
@@ -24,6 +25,7 @@ class RowEventBuilder
         private readonly BinLogServerInfo $binLogServerInfo,
         private readonly LoggerInterface $logger
     ) {
+        $this->filteredTables = new FilteredTables();
     }
 
     public function withBinaryDataReader(BinaryDataReader $binaryDataReader): void
@@ -40,8 +42,14 @@ class RowEventBuilder
             new TableMapCache($this->cache),
             $this->config,
             $this->binLogServerInfo,
-            $this->logger
+            $this->logger,
+            $this->filteredTables
         );
+    }
+
+    public function forgetFilteredTables(): void
+    {
+        $this->filteredTables->clear();
     }
 
     public function withEventInfo(EventInfo $eventInfo): void

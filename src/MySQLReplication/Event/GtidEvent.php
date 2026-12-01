@@ -6,6 +6,7 @@ namespace MySQLReplication\Event;
 
 use MySQLReplication\BinaryDataReader\BinaryDataReader;
 use MySQLReplication\Event\DTO\GTIDLogDTO;
+use MySQLReplication\Gtid\Gtid;
 
 class GtidEvent extends EventCommon
 {
@@ -15,13 +16,7 @@ class GtidEvent extends EventCommon
         $sid = BinaryDataReader::unpack('H*', $this->binaryDataReader->read(16))[1];
         $gno = $this->binaryDataReader->readUInt64();
 
-        $gtid = vsprintf(
-            '%s%s%s%s%s%s%s%s-%s%s%s%s-%s%s%s%s-%s%s%s%s-%s%s%s%s%s%s%s%s%s%s%s%s',
-            str_split($sid)
-        ) . ':' . $gno;
-
-        $this->eventInfo->binLogCurrent
-            ->setGtid($gtid);
+        $gtid = Gtid::formatSid($sid) . ':' . $gno;
 
         return new GTIDLogDTO($this->eventInfo, $commit_flag, $gtid);
     }

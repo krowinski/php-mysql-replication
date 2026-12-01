@@ -11,6 +11,7 @@ use MySQLReplication\BinLog\BinLogServerInfo;
 use MySQLReplication\BinLog\BinLogSocketConnect;
 use MySQLReplication\Cache\ArrayCache;
 use MySQLReplication\Config\Config;
+use MySQLReplication\Repository\ControlConnectionParams;
 use MySQLReplication\Event\Event;
 use MySQLReplication\Event\RowEvent\RowEventBuilder;
 use MySQLReplication\Event\RowEvent\RowEventFactory;
@@ -46,14 +47,7 @@ class MySQLReplicationFactory
         $config->validate();
 
         if ($repository === null) {
-            $this->connection = DriverManager::getConnection([
-                'user' => $config->user,
-                'password' => $config->password,
-                'host' => $config->host,
-                'port' => $config->port,
-                'driver' => 'pdo_mysql',
-                'charset' => $config->charset,
-            ]);
+            $this->connection = DriverManager::getConnection(ControlConnectionParams::from($config));
             $repository = new MySQLRepository($this->connection);
         }
 
@@ -76,7 +70,8 @@ class MySQLReplicationFactory
             $this->eventDispatcher,
             $cache,
             $config,
-            $this->binLogSocketConnect->getBinLogServerInfo()
+            $this->binLogSocketConnect->getBinLogServerInfo(),
+            $logger
         );
     }
 

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace MySQLReplication\Config;
 
 use JsonSerializable;
+use MySQLReplication\Socket\Socket;
 
 readonly class Config implements JsonSerializable
 {
@@ -34,14 +35,22 @@ readonly class Config implements JsonSerializable
         public bool $useTableMapMetadata = true,
         public array $tablesIgnore = [],
         public array $databasesIgnore = [],
+        public bool $skipUndecodableEvents = false,
+        public bool $ssl = false,
+        public bool $sslVerify = true,
+        public string $sslCa = '',
+        public string $sslCert = '',
+        public string $sslKey = '',
     ) {
     }
 
     public function validate(): void
     {
-        if ($this->host !== '') {
-            $ip = gethostbyname($this->host);
-            if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
+        if ($this->host !== '' && !$this->isUnixSocket()) {
+            $host = trim($this->host, '[]');
+            $ip = gethostbyname($host);
+            // gethostbyname() knows only IPv4: a name with just an AAAA record is valid too
+            if (filter_var($ip, FILTER_VALIDATE_IP) === false && !checkdnsrr($host, 'AAAA')) {
                 throw new ConfigException(ConfigException::IP_ERROR_MESSAGE, ConfigException::IP_ERROR_CODE);
             }
         }
@@ -54,7 +63,7 @@ readonly class Config implements JsonSerializable
         }
         if ($this->gtid !== '') {
             foreach (explode(',', $this->gtid) as $gtid) {
-                if (!(bool)preg_match('/^([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})((?::[0-9-]+)+)$/', $gtid)) {
+                if (!(bool)preg_match('/^([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})((?::[0-9-]+)+)$/', trim($gtid))) {
                     throw new ConfigException(ConfigException::GTID_ERROR_MESSAGE, ConfigException::GTID_ERROR_CODE);
                 }
             }
@@ -122,11 +131,17 @@ readonly class Config implements JsonSerializable
             return false;
         }
 
-        if (in_array($type, $this->eventsIgnore, true)) {
-            return false;
-        }
+        return !$this->isEventIgnored($type);
+    }
 
-        return true;
+    public function isUnixSocket(): bool
+    {
+        return str_starts_with($this->host, Socket::UNIX_PREFIX);
+    }
+
+    public function isEventIgnored(int $type): bool
+    {
+        return in_array($type, $this->eventsIgnore, true);
     }
 
     public function jsonSerialize(): array

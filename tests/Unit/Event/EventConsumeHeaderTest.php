@@ -28,7 +28,7 @@ class EventConsumeHeaderTest extends TestCase
         $socket->method('getResponse')->willReturn(
             chr(0)
             . pack('V', 0xF0000000)   // timestamp
-            . chr(0)                  // type UNKNOWN_EVENT, not subscribed
+            . chr(16)                 // type XID_EVENT, ends a transaction, not subscribed
             . pack('V', 0xFFFFFFFE)   // server id
             . pack('V', 19)           // event size
             . pack('V', 0x90000000)   // next position, past 2 GiB

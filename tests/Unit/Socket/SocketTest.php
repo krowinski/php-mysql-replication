@@ -13,7 +13,6 @@ use MySQLReplication\Socket\SocketException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
-use ReflectionMethod;
 use RuntimeException;
 
 /**
@@ -52,7 +51,6 @@ class SocketTest extends TestCase
     {
         pcntl_alarm(0);
         pcntl_signal(SIGALRM, SIG_DFL);
-        pcntl_signal(SIGUSR1, SIG_DFL);
 
         if (is_resource($this->peer)) {
             fclose($this->peer);
@@ -69,6 +67,8 @@ class SocketTest extends TestCase
             proc_terminate($this->process);
             proc_close($this->process);
         }
+        // only after the peer is gone: it may still be sending SIGUSR1, whose default action kills the test run
+        pcntl_signal(SIGUSR1, SIG_DFL);
     }
 
     public function testShouldFailASilentConnectionWithinTheReadTimeout(): void
@@ -170,7 +170,7 @@ class SocketTest extends TestCase
             fclose($stream);
 
             $exception = $this->readExpectingFailure($socket, 4);
-            self::assertSame(SOCKET_ECONNRESET, $exception->getCode());
+            self::assertSame(SocketException::SOCKET_DISCONNECTED_CODE, $exception->getCode());
 
             unset($socket);
         } finally {
@@ -252,10 +252,8 @@ class SocketTest extends TestCase
 
     public function testShouldCountTheIdleTimeFromTheLastByteOnceAPacketIsPartlyRead(): void
     {
-        // "ab" at once, "c" at 1.3 s, then silence. The first call returns "ab" when its 1 s timeout ends; the rest
-        // is read call by call, so the read fails 1 s after "c" arrived (about 2.3 s), not a whole timeout after
-        // the call that brought "c" started (about 3 s).
-        $port = $this->spawnPeer('fwrite($c, "ab"); usleep(1300000); fwrite($c, "c"); usleep(3000000);');
+        // "ab" at once, "c" at 0.7 s, then silence: the read fails 1 s after "c" arrived, at about 1.7 s
+        $port = $this->spawnPeer('fwrite($c, "ab"); usleep(700000); fwrite($c, "c"); usleep(3000000);');
         $socket = new Socket(1.0);
         $socket->connectToStream('127.0.0.1', $port);
 
@@ -264,8 +262,8 @@ class SocketTest extends TestCase
         $elapsed = (hrtime(true) - $started) / 1e9;
 
         self::assertSame('No data from the replication source for 1 s (read 3 of 4 bytes).', $exception->getMessage());
-        self::assertGreaterThanOrEqual(2.1, $elapsed);
-        self::assertLessThan(2.7, $elapsed);
+        self::assertGreaterThanOrEqual(1.5, $elapsed);
+        self::assertLessThan(2.3, $elapsed);
     }
 
     public function testShouldReadTheEmptyPacketThatEndsAMaximumLengthPayload(): void
@@ -362,46 +360,52 @@ class SocketTest extends TestCase
         new Socket($timeout);
     }
 
-    /**
-     * @return iterable<string, array{float, array{sec: int, usec: int}}>
-     */
-    public static function timevals(): iterable
+    public function testShouldNotTurnATimeoutBelowOneMillisecondIntoWaitingForever(): void
     {
-        yield 'below one microsecond' => [0.0000001, ['sec' => 0, 'usec' => 1000]];
-        yield 'below one millisecond' => [0.000999, ['sec' => 0, 'usec' => 1000]];
-        yield 'one millisecond' => [0.001, ['sec' => 0, 'usec' => 1000]];
-        yield 'above one millisecond' => [0.0015, ['sec' => 0, 'usec' => 1500]];
-        yield 'whole seconds' => [30.0, ['sec' => 30, 'usec' => 0]];
-        yield 'rounded up to a second' => [0.9999999, ['sec' => 1, 'usec' => 0]];
+        $port = $this->listen();
+        $socket = new Socket(0.0000001);
+        $socket->connectToStream('127.0.0.1', $port);
+        $this->peer = $this->accept();
+
+        self::assertSame(SocketException::SOCKET_READ_TIMEOUT_CODE, $this->readExpectingFailure($socket, 4)->getCode());
     }
 
-    /**
-     * @param array{sec: int, usec: int} $expected
-     */
-    #[DataProvider('timevals')]
-    public function testShouldNeverSetATimeoutBelowOneMillisecond(float $timeout, array $expected): void
+    public function testShouldConnectToAnIpv6Address(): void
     {
-        self::assertSame($expected, (new ReflectionMethod(Socket::class, 'timeval'))->invoke(new Socket(), $timeout));
+        $server = stream_socket_server('tcp://[::1]:0', $errno, $error);
+        if ($server === false) {
+            self::markTestSkipped('No IPv6 loopback: ' . $error);
+        }
+        $this->server = $server;
+        $name = (string)stream_socket_get_name($server, false);
+
+        $socket = new Socket(1.0);
+        $socket->connectToStream('::1', (int)substr($name, strrpos($name, ':') + 1));
+        $this->peer = $this->accept();
+        fwrite($this->peer, 'data');
+
+        self::assertSame('data', $socket->readFromSocket(4));
     }
 
-    /**
-     * The constants are named, not used: providers also run where the sockets extension is missing.
-     *
-     * @return iterable<string, array{float, string, string, bool}>
-     */
-    public static function transferErrors(): iterable
+    public function testShouldConnectToAUnixSocket(): void
     {
-        yield 'EAGAIN on Linux' => [30.0, 'SOCKET_EAGAIN', 'Linux', true];
-        yield 'ETIMEDOUT on Linux' => [30.0, 'SOCKET_ETIMEDOUT', 'Linux', false];
-        yield 'ETIMEDOUT on Windows' => [30.0, 'SOCKET_ETIMEDOUT', 'Windows', true];
-        yield 'ETIMEDOUT on Windows without a timeout' => [0.0, 'SOCKET_ETIMEDOUT', 'Windows', false];
-        yield 'ECONNRESET on Windows' => [30.0, 'SOCKET_ECONNRESET', 'Windows', false];
-    }
+        $path = sys_get_temp_dir() . '/socket-test-' . getmypid() . '.sock';
+        $server = stream_socket_server('unix://' . $path, $errno, $error);
+        if ($server === false) {
+            self::markTestSkipped('No Unix sockets: ' . $error);
+        }
+        $this->server = $server;
 
-    #[DataProvider('transferErrors')]
-    public function testShouldTreatEtimedoutAsATimeoutOnlyOnWindows(float $timeout, string $constant, string $osFamily, bool $expected): void
-    {
-        self::assertSame($expected, (new ReflectionMethod(Socket::class, 'isTransferTimeout'))->invoke(new Socket($timeout), constant($constant), $osFamily));
+        try {
+            $socket = new Socket(1.0);
+            $socket->connectToStream('unix://' . $path, 0);
+            $this->peer = $this->accept();
+            $socket->writeToSocket('ping');
+
+            self::assertSame('ping', fread($this->peer, 4));
+        } finally {
+            unlink($path);
+        }
     }
 
     public function testShouldKeepNoTimeoutForASubclassThatDoesNotCallTheParentConstructor(): void

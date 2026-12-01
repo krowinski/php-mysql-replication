@@ -7,13 +7,17 @@ declare(strict_types=1);
 namespace MySQLReplication\Tests\Integration;
 
 use Doctrine\DBAL\Connection;
+use MySQLReplication\BinLog\CheckpointTracker;
 use MySQLReplication\Config\ConfigBuilder;
 use MySQLReplication\Definitions\ConstEventType;
 use MySQLReplication\Event\DTO\EventDTO;
 use MySQLReplication\Event\DTO\FormatDescriptionEventDTO;
+use MySQLReplication\Event\DTO\MariaDbGtidLogDTO;
 use MySQLReplication\Event\DTO\QueryDTO;
 use MySQLReplication\Event\DTO\RotateDTO;
 use MySQLReplication\Event\DTO\TableMapDTO;
+use MySQLReplication\Event\DTO\WriteRowsDTO;
+use MySQLReplication\Event\EventSubscribers;
 use MySQLReplication\MySQLReplicationFactory;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
@@ -26,7 +30,12 @@ abstract class BaseCase extends TestCase
 
     protected string $database = 'mysqlreplication_test';
 
-    protected ?EventDTO $currentEvent;
+    /**
+     * One consume() can deliver several events, e.g. those of a compressed transaction.
+     *
+     * @var list<EventDTO>
+     */
+    private array $receivedEvents = [];
 
     protected ConfigBuilder $configBuilder;
 
@@ -38,18 +47,11 @@ abstract class BaseCase extends TestCase
     {
         parent::setUp();
 
-        $this->configBuilder = (new ConfigBuilder())
-            ->withUser(getenv('DB_USER') ?: 'root')
-            ->withHost(getenv('DB_HOST') ?: '0.0.0.0')
-            ->withPassword(getenv('DB_PASSWORD') ?: 'root')
-            ->withPort((int) (getenv('DB_PORT') ?: 3306))
-            ->withEventsIgnore($this->getIgnoredEvents());
+        $this->configBuilder = $this->newConfigBuilder()->withEventsIgnore($this->getIgnoredEvents());
 
         $this->connect();
 
-        if ($this->mySQLReplicationFactory?->getServerInfo()->versionRevision >= 8 && $this->mySQLReplicationFactory?->getServerInfo()->isGeneric()) {
-            self::assertInstanceOf(RotateDTO::class, $this->getEvent());
-        }
+        self::assertInstanceOf(RotateDTO::class, $this->getEvent());
         self::assertInstanceOf(FormatDescriptionEventDTO::class, $this->getEvent());
         self::assertInstanceOf(QueryDTO::class, $this->getEvent());
         self::assertInstanceOf(QueryDTO::class, $this->getEvent());
@@ -64,7 +66,17 @@ abstract class BaseCase extends TestCase
 
     public function setEvent(EventDTO $eventDTO): void
     {
-        $this->currentEvent = $eventDTO;
+        // MariaDB opens a transaction with its GTID event where MySQL sends a BEGIN query. Present both the same
+        // way, so one event sequence can be asserted on both servers.
+        if ($eventDTO instanceof MariaDbGtidLogDTO) {
+            // FL_STANDALONE: nothing is opened
+            if (($eventDTO->flag & CheckpointTracker::MARIADB_FL_STANDALONE) !== 0) {
+                return;
+            }
+            $eventDTO = new QueryDTO($eventDTO->getEventInfo(), '', 0, 'BEGIN', 0);
+        }
+
+        $this->receivedEvents[] = $eventDTO;
     }
 
     public function connect(): void
@@ -110,12 +122,62 @@ abstract class BaseCase extends TestCase
         }
 
         // events can be null lets us continue until we find event
-        $this->currentEvent = null;
-        while ($this->currentEvent === null) {
+        while ($this->receivedEvents === []) {
             $this->mySQLReplicationFactory->consume();
         }
-        /** @phpstan-ignore-next-line */
-        return $this->currentEvent;
+
+        return array_shift($this->receivedEvents);
+    }
+
+    /**
+     * A configuration for the server under test, to be adjusted per test.
+     */
+    protected function newConfigBuilder(): ConfigBuilder
+    {
+        return (new ConfigBuilder())
+            ->withUser(getenv('DB_USER') ?: 'root')
+            ->withHost(getenv('DB_HOST') ?: '0.0.0.0')
+            ->withPassword(getenv('DB_PASSWORD') ?: 'root')
+            ->withPort((int)(getenv('DB_PORT') ?: 3306));
+    }
+
+    /**
+     * Reads events of the default connection until one of the given class.
+     *
+     * @template T of EventDTO
+     * @param class-string<T> $class
+     * @return T
+     */
+    protected function skipUntil(string $class): EventDTO
+    {
+        do {
+            $event = $this->getEvent();
+        } while (!$event instanceof $class);
+
+        return $event;
+    }
+
+    /**
+     * Consumes another connection until it delivers inserted rows; null when it does not. Needs a heartbeat, so
+     * that consume() returns without them.
+     */
+    protected function consumeFirstWrite(MySQLReplicationFactory $factory): ?WriteRowsDTO
+    {
+        $recorder = new class () extends EventSubscribers {
+            public ?WriteRowsDTO $received = null;
+
+            public function onWrite(WriteRowsDTO $event): void
+            {
+                $this->received ??= $event;
+            }
+        };
+        $factory->registerSubscriber($recorder);
+        for ($i = 0; $i < 20 && $recorder->received === null; ++$i) {
+            $factory->consume();
+        }
+        $factory->unregisterSubscriber($recorder);
+
+        return $recorder->received;
     }
 
     protected function disconnect(): void
@@ -125,6 +187,7 @@ abstract class BaseCase extends TestCase
         }
         $this->mySQLReplicationFactory->unregisterSubscriber($this->testEventSubscribers);
         $this->mySQLReplicationFactory = null;
+        $this->receivedEvents = [];
     }
 
     protected function checkForVersion(float $version): bool

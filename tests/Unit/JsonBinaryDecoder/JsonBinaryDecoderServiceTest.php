@@ -39,7 +39,7 @@ class JsonBinaryDecoderServiceTest extends TestCase
         // type=INT16(5) + int16 value 42
         $binary = pack('C', JsonBinaryDecoderService::INT16) . pack('v', 42);
         $service = JsonBinaryDecoderService::makeJsonBinaryDecoder($binary);
-        self::assertSame('"42"', $service->parseToString());
+        self::assertSame('42', $service->parseToString());
     }
 
     public function testShouldParseUInt16Scalar(): void
@@ -47,7 +47,7 @@ class JsonBinaryDecoderServiceTest extends TestCase
         // type=UINT16(6) + uint16 value 1000
         $binary = pack('C', JsonBinaryDecoderService::UINT16) . pack('v', 1000);
         $service = JsonBinaryDecoderService::makeJsonBinaryDecoder($binary);
-        self::assertSame('"1000"', $service->parseToString());
+        self::assertSame('1000', $service->parseToString());
     }
 
     public function testShouldParseDouble(): void

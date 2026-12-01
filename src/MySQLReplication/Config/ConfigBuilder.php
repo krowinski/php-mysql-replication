@@ -25,6 +25,12 @@ class ConfigBuilder
     private string $binLogPosition = '';
 
     private array $eventsOnly = [];
+    private bool $skipUndecodableEvents = false;
+    private bool $ssl = false;
+    private bool $sslVerify = true;
+    private string $sslCa = '';
+    private string $sslCert = '';
+    private string $sslKey = '';
 
     private array $eventsIgnore = [];
 
@@ -249,6 +255,57 @@ class ConfigBuilder
         return $this;
     }
 
+    /**
+     * Continue past events whose row changes cannot be decoded, losing those changes, instead of throwing.
+     */
+    public function withSkipUndecodableEvents(bool $skipUndecodableEvents = true): self
+    {
+        $this->skipUndecodableEvents = $skipUndecodableEvents;
+
+        return $this;
+    }
+
+    /**
+     * Encrypt both connections to the server. The certificate and host name are verified.
+     */
+    public function withSsl(bool $ssl = true): self
+    {
+        $this->ssl = $ssl;
+
+        return $this;
+    }
+
+    /**
+     * Turning verification off keeps the traffic encrypted but accepts any server, including an impostor.
+     */
+    public function withSslVerify(bool $sslVerify): self
+    {
+        $this->sslVerify = $sslVerify;
+
+        return $this;
+    }
+
+    /**
+     * @param string $sslCa path to the certificate authority that signed the server certificate
+     */
+    public function withSslCa(string $sslCa): self
+    {
+        $this->sslCa = $sslCa;
+
+        return $this;
+    }
+
+    /**
+     * Client certificate, for accounts that require one.
+     */
+    public function withSslClientCertificate(string $sslCert, string $sslKey): self
+    {
+        $this->sslCert = $sslCert;
+        $this->sslKey = $sslKey;
+
+        return $this;
+    }
+
     public function build(): Config
     {
         return new Config(
@@ -277,6 +334,12 @@ class ConfigBuilder
             $this->useTableMapMetadata,
             $this->tablesIgnore,
             $this->databasesIgnore,
+            $this->skipUndecodableEvents,
+            $this->ssl,
+            $this->sslVerify,
+            $this->sslCa,
+            $this->sslCert,
+            $this->sslKey,
         );
     }
 }

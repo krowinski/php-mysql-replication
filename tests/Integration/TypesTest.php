@@ -868,36 +868,36 @@ class TypesTest extends BaseCase
 
         $results = $event->values;
 
-        self::assertEquals(null, $results[0]['j']);
-        self::assertEquals('{"a":2}', $results[1]['j']);
-        self::assertEquals('[1,2]', $results[2]['j']);
-        self::assertEquals('{"a":"b","c":"d","ab":"abc","bc":["x","y"]}', $results[3]['j']);
-        self::assertEquals('["here",["I","am"],"!!!"]', $results[4]['j']);
-        self::assertEquals('"scalar string"', $results[5]['j']);
-        self::assertEquals('true', $results[6]['j']);
-        self::assertEquals('false', $results[7]['j']);
-        self::assertEquals('"null"', $results[8]['j']);
-        self::assertEquals('"-1"', $results[9]['j']);
-        self::assertEquals('"1"', $results[10]['j']);
-        self::assertEquals('"32767"', $results[11]['j']);
-        self::assertEquals('"32768"', $results[12]['j']);
-        self::assertEquals('"-32768"', $results[13]['j']);
-        self::assertEquals('"-32769"', $results[14]['j']);
-        self::assertEquals('"2147483647"', $results[15]['j']);
-        self::assertEquals('"2147483648"', $results[16]['j']);
-        self::assertEquals('"-2147483648"', $results[17]['j']);
-        self::assertEquals('"-2147483649"', $results[18]['j']);
-        self::assertEquals('"18446744073709551615"', $results[19]['j']);
-        self::assertEquals('"1.844674407371E+19"', $results[20]['j']);
-        self::assertEquals('"3.14"', $results[21]['j']);
-        self::assertEquals('{}', $results[22]['j']);
-        self::assertEquals('[]', $results[23]['j']);
-        self::assertEquals('[]', $results[24]['j']);
-        self::assertEquals('{"bool":true}', $results[25]['j']);
-        self::assertEquals('{"bool":false}', $results[26]['j']);
-        self::assertEquals('{"null":null}', $results[27]['j']);
-        self::assertEquals('["\"test"]', $results[28]['j']);
-        self::assertEquals('"4294967295"', $results[29]['j']);
+        self::assertSame(null, $results[0]['j']);
+        self::assertSame('{"a":2}', $results[1]['j']);
+        self::assertSame('[1,2]', $results[2]['j']);
+        self::assertSame('{"a":"b","c":"d","ab":"abc","bc":["x","y"]}', $results[3]['j']);
+        self::assertSame('["here",["I","am"],"!!!"]', $results[4]['j']);
+        self::assertSame('"scalar string"', $results[5]['j']);
+        self::assertSame('true', $results[6]['j']);
+        self::assertSame('false', $results[7]['j']);
+        self::assertSame('null', $results[8]['j']);
+        self::assertSame('-1', $results[9]['j']);
+        self::assertSame('1', $results[10]['j']);
+        self::assertSame('32767', $results[11]['j']);
+        self::assertSame('32768', $results[12]['j']);
+        self::assertSame('-32768', $results[13]['j']);
+        self::assertSame('-32769', $results[14]['j']);
+        self::assertSame('2147483647', $results[15]['j']);
+        self::assertSame('2147483648', $results[16]['j']);
+        self::assertSame('-2147483648', $results[17]['j']);
+        self::assertSame('-2147483649', $results[18]['j']);
+        self::assertSame('18446744073709551615', $results[19]['j']);
+        self::assertSame('1.8446744073709552e+19', $results[20]['j']);
+        self::assertSame('3.14', $results[21]['j']);
+        self::assertSame('{}', $results[22]['j']);
+        self::assertSame('[]', $results[23]['j']);
+        self::assertSame('[]', $results[24]['j']);
+        self::assertSame('{"bool":true}', $results[25]['j']);
+        self::assertSame('{"bool":false}', $results[26]['j']);
+        self::assertSame('{"null":null}', $results[27]['j']);
+        self::assertSame('["\"test"]', $results[28]['j']);
+        self::assertSame('4294967295', $results[29]['j']);
     }
 
     public function testShouldDecodeLiteralsAndShortIntsInsideLargeJsonDocuments(): void

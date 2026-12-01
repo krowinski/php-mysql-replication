@@ -5,17 +5,30 @@ declare(strict_types=1);
 namespace MySQLReplication\Socket;
 
 use InvalidArgumentException;
-use Socket as NativeSocket;
 
-class Socket implements SocketInterface
+/**
+ * Transport over PHP streams: TCP (IPv4 and IPv6) or a Unix socket, with optional TLS.
+ *
+ * The stream is non-blocking and every wait goes through stream_select(), so the timeout always measures the
+ * time without progress, whatever interrupts the wait.
+ */
+class Socket implements TlsSocketInterface
 {
     /** The largest timeout a timeval's seconds field holds on every platform. */
     private const MAX_TIMEOUT_SECONDS = 2147483647.0;
 
-    /** PHP converts the timeval to whole milliseconds on Windows, where a smaller value becomes 0: wait forever. */
-    private const MIN_TIMEOUT_MICROSECONDS = 1000;
+    /** A smaller timeout is raised to this one, so it can never round down to "wait forever". */
+    private const MIN_TIMEOUT_SECONDS = 0.001;
 
-    private NativeSocket $socket;
+    private const WRITE_CHUNK_LENGTH = 1048576;
+
+    public const UNIX_PREFIX = 'unix://';
+
+    /** fread() allocates what it is asked for before reading, while one call returns far less. */
+    private const READ_CHUNK_LENGTH = 65536;
+
+    /** @var resource|null */
+    private $stream;
 
     /**
      * Declared with a default rather than promoted, so a subclass with its own constructor keeps the
@@ -23,11 +36,8 @@ class Socket implements SocketInterface
      */
     private float $timeoutSeconds = 0.0;
 
-    /** Whether a signal left SO_RCVTIMEO shorter than the configured timeout; restored before the next wait. */
-    private bool $receiveTimeoutShortened = false;
-
-    /** The same for SO_SNDTIMEO. */
-    private bool $sendTimeoutShortened = false;
+    /** The last warning or notice of a stream call, which is where PHP reports why it failed. */
+    private string $lastError = '';
 
     /**
      * @param float $timeoutSeconds How long connect, a read or a write may wait without any progress; 0 waits
@@ -35,10 +45,8 @@ class Socket implements SocketInterface
      *                              source sends an event or a heartbeat at least once per period, so a
      *                              timeout of several periods turns a silently dropped connection into a
      *                              SocketException. Without heartbeats (heartbeatPeriod is 0 by default) an
-     *                              idle stream also times out. A read fails after one timeout
-     *                              without any new byte; a packet already partly received gets at most one
-     *                              more timeout before it fails (so at most two timeouts after its last byte).
-     *                              Signals that interrupt a call do not extend the timeout.
+     *                              idle stream also times out. Signals that interrupt a wait do not extend the
+     *                              timeout.
      */
     public function __construct(float $timeoutSeconds = 0.0)
     {
@@ -46,248 +54,251 @@ class Socket implements SocketInterface
             throw new InvalidArgumentException('The socket timeout must be 0 (disabled) or a finite positive number of seconds.');
         }
 
-        $this->timeoutSeconds = $timeoutSeconds;
+        $this->timeoutSeconds = $timeoutSeconds > 0.0 ? max($timeoutSeconds, self::MIN_TIMEOUT_SECONDS) : 0.0;
     }
 
     public function __destruct()
     {
-        if (!isset($this->socket)) {
+        if ($this->stream === null) {
             return;
         }
 
         // A dead connection cannot shut down cleanly; that is not an error worth a warning here.
-        @socket_shutdown($this->socket);
-        socket_close($this->socket);
+        $this->quietly(fn () => stream_socket_shutdown($this->stream, STREAM_SHUT_RDWR));
+        $this->quietly(fn () => fclose($this->stream));
     }
 
+    /**
+     * @param string $host a host name, an IPv4 or IPv6 address, or unix:///path/to/mysqld.sock
+     */
     public function connectToStream(string $host, int $port): void
     {
-        $socket = socket_create(AF_INET, SOCK_STREAM, SOL_TCP);
-        if ($socket === false) {
-            throw new SocketException(SocketException::SOCKET_UNABLE_TO_CREATE_MESSAGE . socket_strerror(socket_last_error()), SocketException::SOCKET_UNABLE_TO_CREATE_CODE);
-        }
-        $this->socket = $socket;
-        socket_set_block($this->socket);
-        socket_set_option($this->socket, SOL_SOCKET, SO_KEEPALIVE, 1);
-
-        if ($this->timeoutSeconds > 0.0) {
-            // SO_RCVTIMEO bounds each blocking recv; SO_SNDTIMEO bounds each write and, on Linux, the blocking connect.
-            $this->setTimeout(SO_RCVTIMEO, $this->timeoutSeconds);
-            $this->setTimeout(SO_SNDTIMEO, $this->timeoutSeconds);
+        if (str_starts_with($host, self::UNIX_PREFIX)) {
+            $address = $host;
+        } else {
+            $address = 'tcp://' . (str_contains($host, ':') ? '[' . trim($host, '[]') . ']' : $host) . ':' . $port;
         }
 
-        // Failures are reported as a SocketException, which callers treat as retryable. Without the silence
-        // operator PHP also raises a warning, which a framework error handler (Laravel's) turns into an
-        // ErrorException that bypasses the reconnect path. The same applies to every socket call below.
-        if (!@socket_connect($this->socket, $host, $port)) {
-            $code = $this->getSocketErrorCode();
-            if ($this->isTimeout($code) || $code === SOCKET_EINPROGRESS) {
-                throw new SocketException(sprintf(SocketException::SOCKET_CONNECT_TIMEOUT_MESSAGE, $this->timeoutSeconds, $code), SocketException::SOCKET_CONNECT_TIMEOUT_CODE);
+        $errorCode = 0;
+        $errorMessage = '';
+        $started = hrtime(true);
+        // Failures are reported as a SocketException, which callers treat as retryable, never as a warning that
+        // a framework error handler (Laravel's) would turn into an ErrorException bypassing the reconnect path.
+        $stream = $this->quietly(function () use ($address, &$errorCode, &$errorMessage) {
+            return stream_socket_client(
+                $address,
+                $errorCode,
+                $errorMessage,
+                $this->timeoutSeconds > 0.0 ? $this->timeoutSeconds : -1
+            );
+        });
+
+        if (!is_resource($stream)) {
+            $errorCode = is_int($errorCode) ? $errorCode : 0;
+            if ($this->timeoutSeconds > 0.0 && $this->secondsSince($started) >= $this->timeoutSeconds) {
+                throw new SocketException(sprintf(SocketException::SOCKET_CONNECT_TIMEOUT_MESSAGE, $this->timeoutSeconds, $errorCode), SocketException::SOCKET_CONNECT_TIMEOUT_CODE);
             }
 
-            throw new SocketException($this->getSocketErrorMessage(), $code);
+            throw new SocketException(
+                SocketException::SOCKET_UNABLE_TO_CREATE_MESSAGE . (is_string($errorMessage) && $errorMessage !== '' ? $errorMessage : $this->lastError),
+                $errorCode !== 0 ? $errorCode : SocketException::SOCKET_UNABLE_TO_CREATE_CODE
+            );
+        }
+
+        $this->stream = $stream;
+        stream_set_blocking($stream, false);
+        stream_set_read_buffer($stream, 0);
+        $this->keepAlive($stream);
+    }
+
+    public function enableTls(array $options): void
+    {
+        $stream = $this->getStream();
+        foreach ($options as $name => $value) {
+            stream_context_set_option($stream, 'ssl', $name, $value);
+        }
+
+        $idleSince = hrtime(true);
+        while (true) {
+            $result = $this->quietly(static fn () => stream_socket_enable_crypto(
+                $stream,
+                true,
+                STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT
+            ));
+            if ($result === true) {
+                return;
+            }
+            // 0: the handshake needs more data from the server
+            if ($result === false || !$this->wait(false, $idleSince)) {
+                throw new SocketException(
+                    SocketException::SOCKET_TLS_FAILED_MESSAGE . ($this->lastError !== '' ? $this->lastError : 'timed out'),
+                    SocketException::SOCKET_TLS_FAILED_CODE
+                );
+            }
         }
     }
 
     public function readFromSocket(int $length): string
     {
-        // A payload of exactly 16,777,215 bytes (or a multiple) ends with an empty packet. socket_recv() refuses a
-        // zero length with false and no error code, which used to surface as SocketException("Success", 0) and a
-        // replay of the same event on every reconnect.
-        if ($length === 0) {
+        // A payload of exactly 16,777,215 bytes (or a multiple) ends with an empty packet: nothing to read.
+        if ($length <= 0) {
             return '';
         }
 
-        // A read that failed after a signal may have left a shortened timeout behind.
-        $this->restoreTimeout(SO_RCVTIMEO);
+        $stream = $this->getStream();
+        $data = '';
+        $idleSince = hrtime(true);
 
-        $started = hrtime(true);
-        $received = @socket_recv($this->socket, $buf, $length, MSG_WAITALL);
-        if ($length === $received) {
-            return $buf;
+        while (true) {
+            // read before waiting: TLS may already hold decrypted bytes that select() knows nothing about
+            $chunk = $this->quietly(static fn () => fread($stream, max(1, min($length - strlen($data), self::READ_CHUNK_LENGTH))));
+
+            if (!is_string($chunk)) {
+                // e.g. a reset connection, for which streams report no errno
+                throw new SocketException(trim(SocketException::SOCKET_DISCONNECTED_MESSAGE . ' ' . $this->lastError), SocketException::SOCKET_DISCONNECTED_CODE);
+            }
+
+            if ($chunk !== '') {
+                $data .= $chunk;
+                if (strlen($data) === $length) {
+                    return $data;
+                }
+                $idleSince = hrtime(true);
+                continue;
+            }
+
+            if (feof($stream)) {
+                throw new SocketException(SocketException::SOCKET_DISCONNECTED_MESSAGE, SocketException::SOCKET_DISCONNECTED_CODE);
+            }
+
+            if (!$this->wait(false, $idleSince)) {
+                throw new SocketException(sprintf(SocketException::SOCKET_READ_TIMEOUT_MESSAGE, $this->timeoutSeconds, strlen($data), $length), SocketException::SOCKET_READ_TIMEOUT_CODE);
+            }
         }
-
-        $progressed = is_int($received) && $received > 0;
-
-        // Bytes may have arrived at any point of the first call, so the idle time counts from now; a call that
-        // brought nothing (a signal) counts from its start.
-        return $this->readRemainder($length, $received, $progressed ? $buf : '', $progressed ? hrtime(true) : $started);
     }
 
     public function writeToSocket(string $data): void
     {
+        $stream = $this->getStream();
         $length = strlen($data);
         $written = 0;
-        $this->restoreTimeout(SO_SNDTIMEO);
         $idleSince = hrtime(true);
 
         while ($written < $length) {
-            $sent = @socket_write($this->socket, $written === 0 ? $data : substr($data, $written), $length - $written);
+            $chunk = substr($data, $written, self::WRITE_CHUNK_LENGTH);
+            $sent = $this->quietly(static fn () => fwrite($stream, $chunk));
 
-            if ($sent === false) {
-                $code = $this->getSocketErrorCode();
-                if ($code === SOCKET_EINTR && $this->shortenTimeoutAfterInterrupt(SO_SNDTIMEO, $idleSince)) {
-                    continue;
-                }
-                if ($code === SOCKET_EINTR || $this->isTransferTimeout($code)) {
-                    throw new SocketException(sprintf(SocketException::SOCKET_WRITE_TIMEOUT_MESSAGE, $written, $length, $this->timeoutSeconds), SocketException::SOCKET_WRITE_TIMEOUT_CODE);
-                }
-
-                throw new SocketException(SocketException::SOCKET_UNABLE_TO_WRITE_MESSAGE . $this->getSocketErrorMessage(), SocketException::SOCKET_UNABLE_TO_WRITE_CODE);
+            if (!is_int($sent)) {
+                throw new SocketException(SocketException::SOCKET_UNABLE_TO_WRITE_MESSAGE . $this->lastError, SocketException::SOCKET_UNABLE_TO_WRITE_CODE);
             }
 
-            if ($sent === 0) {
-                throw new SocketException(SocketException::SOCKET_UNABLE_TO_WRITE_MESSAGE . 'no bytes written', SocketException::SOCKET_UNABLE_TO_WRITE_CODE);
-            }
-
-            $written += $sent;
-            $idleSince = hrtime(true);
-            $this->restoreTimeout(SO_SNDTIMEO);
-        }
-    }
-
-    /**
-     * Finishes a read whose first MSG_WAITALL call came back short. A short count comes from the read timeout
-     * after partial data, a signal, or the peer closing; each further call waits at most one timeout for the
-     * next bytes, so a packet that keeps arriving, however slowly, is read whole, and a connection that stops
-     * delivering fails within one timeout.
-     */
-    private function readRemainder(int $length, int|false $received, string $data, int|float $idleSince): string
-    {
-        while (true) {
-            if ($received === 0) {
-                // http://php.net/manual/en/function.socket-recv.php#47182
-                throw new SocketException(SocketException::SOCKET_DISCONNECTED_MESSAGE, SocketException::SOCKET_DISCONNECTED_CODE);
-            }
-
-            if ($received === false) {
-                $code = $this->getSocketErrorCode();
-                $interrupted = $code === SOCKET_EINTR;
-                if (!$interrupted || !$this->shortenTimeoutAfterInterrupt(SO_RCVTIMEO, $idleSince)) {
-                    if ($interrupted || $this->isTransferTimeout($code)) {
-                        throw new SocketException(sprintf(SocketException::SOCKET_READ_TIMEOUT_MESSAGE, $this->timeoutSeconds, strlen($data), $length), SocketException::SOCKET_READ_TIMEOUT_CODE);
-                    }
-
-                    throw new SocketException($this->getSocketErrorMessage(), $code);
-                }
-            }
-
-            if (strlen($data) === $length) {
-                return $data;
-            }
-
-            // Without MSG_WAITALL each call returns as soon as any bytes arrive, so the timeout measures
-            // time without progress rather than time to complete the packet.
-            $received = @socket_recv($this->socket, $chunk, $length - strlen($data), 0);
-            if (is_int($received) && $received > 0) {
-                $data .= $chunk;
+            if ($sent > 0) {
+                $written += $sent;
                 $idleSince = hrtime(true);
-                $this->restoreTimeout(SO_RCVTIMEO);
+                continue;
+            }
+
+            if (feof($stream)) {
+                throw new SocketException(SocketException::SOCKET_UNABLE_TO_WRITE_MESSAGE . 'connection closed', SocketException::SOCKET_UNABLE_TO_WRITE_CODE);
+            }
+
+            if (!$this->wait(true, $idleSince)) {
+                throw new SocketException(sprintf(SocketException::SOCKET_WRITE_TIMEOUT_MESSAGE, $written, $length, $this->timeoutSeconds), SocketException::SOCKET_WRITE_TIMEOUT_CODE);
             }
         }
     }
 
     /**
-     * A signal interrupts a timed call with EINTR, and the next call would start a whole new timeout, so a
-     * handled signal that keeps recurring could hold a dead connection open forever. After an interrupt the
-     * next call gets only what is left of the timeout since the last progress.
+     * Waits until the stream can be read or written.
      *
      * @param int|float $idleSince hrtime(true) at the last progress
      *
      * @return bool false when the timeout since the last progress has run out
      */
-    private function shortenTimeoutAfterInterrupt(int $option, int|float $idleSince): bool
+    private function wait(bool $forWrite, int|float $idleSince): bool
     {
-        if ($this->timeoutSeconds <= 0.0) {
-            return true;
-        }
+        while (true) {
+            $seconds = null;
+            $microseconds = 0;
+            if ($this->timeoutSeconds > 0.0) {
+                $remaining = $this->timeoutSeconds - $this->secondsSince($idleSince);
+                if ($remaining <= 0.0) {
+                    return false;
+                }
+                $seconds = (int)$remaining;
+                $microseconds = (int)(($remaining - $seconds) * 1_000_000);
+            }
 
-        $remaining = $this->timeoutSeconds - (hrtime(true) - $idleSince) / 1e9;
-        if ($remaining <= 0.0) {
-            return false;
-        }
+            $read = $forWrite ? [] : [$this->getStream()];
+            $write = $forWrite ? [$this->getStream()] : [];
+            $except = [];
+            $ready = $this->quietly(static function () use (&$read, &$write, &$except, $seconds, $microseconds) {
+                return stream_select($read, $write, $except, $seconds, $microseconds);
+            });
 
-        $this->setTimeout($option, $remaining);
-        if ($option === SO_RCVTIMEO) {
-            $this->receiveTimeoutShortened = true;
-        } else {
-            $this->sendTimeoutShortened = true;
+            if ($ready === false && !str_contains($this->lastError, 'Interrupted system call')) {
+                throw new SocketException($this->lastError, SocketException::SOCKET_DISCONNECTED_CODE);
+            }
+            if ($ready > 0) {
+                return true;
+            }
+            // interrupted by a signal, or nothing yet: the next round waits only for what is left
         }
-
-        return true;
     }
 
     /**
-     * Puts back the configured timeout after progress, or before the next call when a failed one left it short.
+     * Streams have no option for TCP keepalive; it can be set only when ext-sockets is installed.
+     *
+     * @param resource $stream
      */
-    private function restoreTimeout(int $option): void
+    private function keepAlive($stream): void
     {
-        if ($option === SO_RCVTIMEO ? !$this->receiveTimeoutShortened : !$this->sendTimeoutShortened) {
+        if (!function_exists('socket_import_stream')) {
             return;
         }
 
-        $this->setTimeout($option, $this->timeoutSeconds);
-        if ($option === SO_RCVTIMEO) {
-            $this->receiveTimeoutShortened = false;
-        } else {
-            $this->sendTimeoutShortened = false;
-        }
-    }
-
-    private function setTimeout(int $option, float $seconds): void
-    {
-        // Silenced like the calls below: a refused option must reach the caller as code 1004, not as a warning
-        // that a framework error handler turns into an ErrorException.
-        if (!@socket_set_option($this->socket, SOL_SOCKET, $option, $this->timeval($seconds))) {
-            throw new SocketException(SocketException::SOCKET_UNABLE_TO_SET_TIMEOUT_MESSAGE . $this->getSocketErrorMessage(), SocketException::SOCKET_UNABLE_TO_SET_TIMEOUT_CODE);
-        }
-    }
-
-    private function isTimeout(int $code): bool
-    {
-        return $this->timeoutSeconds > 0.0 && in_array($code, [SOCKET_EAGAIN, SOCKET_EWOULDBLOCK], true);
+        $this->quietly(static function () use ($stream): void {
+            $socket = socket_import_stream($stream);
+            if ($socket !== false) {
+                // not available on Unix sockets, which have no use for it
+                socket_set_option($socket, SOL_SOCKET, SO_KEEPALIVE, 1);
+            }
+        });
     }
 
     /**
-     * Winsock reports an expired SO_RCVTIMEO or SO_SNDTIMEO as WSAETIMEDOUT. Elsewhere ETIMEDOUT is the kernel
-     * giving up on the connection (keepalive or retransmissions), which keeps its own error code.
+     * @return resource
      */
-    private function isTransferTimeout(int $code, string $osFamily = PHP_OS_FAMILY): bool
+    private function getStream()
     {
-        return $this->isTimeout($code)
-            || ($this->timeoutSeconds > 0.0 && $osFamily === 'Windows' && $code === SOCKET_ETIMEDOUT);
+        if ($this->stream === null) {
+            throw new SocketException(SocketException::SOCKET_DISCONNECTED_MESSAGE, SocketException::SOCKET_DISCONNECTED_CODE);
+        }
+
+        return $this->stream;
     }
 
     /**
-     * @return array{sec: int, usec: int}
+     * Runs a stream call without letting its warnings reach the application's error handler, keeping the message.
      */
-    private function timeval(float $timeoutSeconds): array
+    private function quietly(callable $call): mixed
     {
-        $seconds = (int)floor($timeoutSeconds);
-        $microseconds = (int)round(($timeoutSeconds - $seconds) * 1_000_000);
+        $this->lastError = '';
+        set_error_handler(function (int $level, string $message): bool {
+            $this->lastError = $message;
 
-        if ($microseconds >= 1_000_000) {
-            ++$seconds;
-            $microseconds -= 1_000_000;
+            return true;
+        });
+
+        try {
+            return $call();
+        } finally {
+            restore_error_handler();
         }
-
-        if ($seconds === 0 && $microseconds < self::MIN_TIMEOUT_MICROSECONDS) {
-            $microseconds = self::MIN_TIMEOUT_MICROSECONDS;
-        }
-
-        return [
-            'sec' => $seconds,
-            'usec' => $microseconds,
-        ];
     }
 
-    private function getSocketErrorMessage(): string
+    private function secondsSince(int|float $since): float
     {
-        return socket_strerror($this->getSocketErrorCode());
-    }
-
-    private function getSocketErrorCode(): int
-    {
-        return isset($this->socket) ? socket_last_error($this->socket) : socket_last_error();
+        return (hrtime(true) - $since) / 1e9;
     }
 }

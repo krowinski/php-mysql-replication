@@ -15,11 +15,29 @@ class GtidCollection extends ArrayCollection
     public static function makeCollectionFromString(string $gtids): self
     {
         $collection = new self();
-        foreach (array_filter(explode(',', $gtids), static fn (string $part): bool => $part !== '') as $gtid) {
+        foreach (array_filter(explode(',', $gtids), static fn (string $part): bool => trim($part) !== '') as $gtid) {
             $collection->add(new Gtid($gtid));
         }
 
         return $collection;
+    }
+
+    public function merge(Gtid $gtid): void
+    {
+        foreach ($this->toArray() as $existing) {
+            if ($existing->hasSameSid($gtid)) {
+                $existing->merge($gtid);
+
+                return;
+            }
+        }
+
+        $this->add($gtid);
+    }
+
+    public function __toString(): string
+    {
+        return implode(',', array_map(strval(...), $this->toArray()));
     }
 
     public function getEncodedLength(): int

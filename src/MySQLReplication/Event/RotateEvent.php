@@ -16,11 +16,6 @@ class RotateEvent extends EventCommon
         $binFilePos = $this->binaryDataReader->readUInt64();
         $binFileName = $this->binaryDataReader->read($this->eventInfo->getSizeNoHeader() - $this->getSizeToRemoveByVersion());
 
-        $this->eventInfo->binLogCurrent
-            ->setBinLogPosition($binFilePos);
-        $this->eventInfo->binLogCurrent
-            ->setBinFileName($binFileName);
-
         return new RotateDTO($this->eventInfo, $binFilePos, $binFileName);
     }
 

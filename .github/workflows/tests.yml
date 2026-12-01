@@ -32,6 +32,8 @@ jobs:
             loose-binlog_rows_query_log_events=ON
             loose-binlog_annotate_row_events=ON
             log_bin=binlog
+            loose-gtid_mode=ON
+            loose-enforce_gtid_consistency=ON
           root-password: root
 
       - name: set up timezones
@@ -41,6 +43,8 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
+          # zstd: optional for the library, needed to test compressed transactions
+          extensions: zstd
           coverage: xdebug
 
       - name: Validate composer.json and composer.lock

@@ -38,9 +38,7 @@ class TableMapMetadataTest extends BaseCase
 
         // connect() doesn't replay setUp()'s initial-event dance; reproduce it here so
         // createAndInsertValue() sees the same starting position it expects.
-        if ($this->mySQLReplicationFactory?->getServerInfo()->versionRevision >= 8 && $this->mySQLReplicationFactory?->getServerInfo()->isGeneric()) {
-            self::assertInstanceOf(RotateDTO::class, $this->getEvent());
-        }
+        self::assertInstanceOf(RotateDTO::class, $this->getEvent());
         self::assertInstanceOf(FormatDescriptionEventDTO::class, $this->getEvent());
         self::assertInstanceOf(QueryDTO::class, $this->getEvent());
         self::assertInstanceOf(QueryDTO::class, $this->getEvent());

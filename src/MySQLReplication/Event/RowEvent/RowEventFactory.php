@@ -14,6 +14,11 @@ readonly class RowEventFactory
     ) {
     }
 
+    public function forgetFilteredTables(): void
+    {
+        $this->rowEventBuilder->forgetFilteredTables();
+    }
+
     public function makeRowEvent(BinaryDataReader $binaryDataReader, EventInfo $eventInfo): RowEvent
     {
         $this->rowEventBuilder->withBinaryDataReader($binaryDataReader);

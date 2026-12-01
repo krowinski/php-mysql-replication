@@ -7,6 +7,8 @@ namespace MySQLReplication\JsonBinaryDecoder;
 use InvalidArgumentException;
 use LengthException;
 use MySQLReplication\BinaryDataReader\BinaryDataReader;
+use MySQLReplication\BinaryDataReader\DecimalDecoder;
+use MySQLReplication\Definitions\ConstFieldType;
 
 /**
  * @see https://github.com/mysql/mysql-server/blob/5.7/sql/json_binary.cc
@@ -40,7 +42,11 @@ readonly class JsonBinaryDecoderService
     public const DOUBLE = 11;
 
     public const STRING = 12;
-    //public const OPAQUE = 15;
+
+    /**
+     * A value of a MySQL type JSON has no form for: field type, length, then the type's binary value.
+     */
+    public const OPAQUE = 15;
 
     public const LITERAL_NULL = 0;
 
@@ -124,13 +130,7 @@ readonly class JsonBinaryDecoderService
 
             foreach ($entities as $i => $entity) {
                 if ($dataType === self::SCALAR) {
-                    if ($entity['value']->value === null) {
-                        $this->jsonBinaryDecoderFormatter->formatValue('null');
-                    } elseif (is_bool($entity['value']->value)) {
-                        $this->jsonBinaryDecoderFormatter->formatValueBool($entity['value']->value);
-                    } else {
-                        $this->jsonBinaryDecoderFormatter->formatValue($entity['value']->value);
-                    }
+                    $this->formatScalar($entity['value']);
                     continue;
                 }
 
@@ -289,17 +289,78 @@ readonly class JsonBinaryDecoderService
             $data = ($this->binaryDataReader->readDouble());
         } elseif ($type === self::STRING) {
             $data = ($this->binaryDataReader->read($this->readVariableInt()));
-        } /**
-         * else if (self::OPAQUE === $type)
-         * {
-         *
-         * }
-         */
-        else {
+        } elseif ($type === self::OPAQUE) {
+            $data = $this->readOpaque();
+        } else {
             throw new JsonBinaryDecoderException(JsonBinaryDecoderException::UNKNOWN_JSON_TYPE_MESSAGE . $type, JsonBinaryDecoderException::UNKNOWN_JSON_TYPE_CODE);
         }
 
         return new JsonBinaryDecoderValue(true, $data, $type);
+    }
+
+    /**
+     * Rendered as the server renders it, always as a string, which keeps the precision of DECIMAL.
+     */
+    private function readOpaque(): string
+    {
+        $fieldType = $this->binaryDataReader->readUInt8();
+        $value = $this->binaryDataReader->read($this->readVariableInt());
+
+        return match ($fieldType) {
+            ConstFieldType::NEWDECIMAL, ConstFieldType::DECIMAL => self::opaqueDecimal($value),
+            ConstFieldType::DATE => substr(self::opaqueDateTime($value), 0, 10),
+            ConstFieldType::DATETIME, ConstFieldType::TIMESTAMP => self::opaqueDateTime($value),
+            ConstFieldType::TIME => self::opaqueTime($value),
+            // raw bytes would not be valid inside a JSON string
+            default => 'base64:type' . $fieldType . ':' . base64_encode($value),
+        };
+    }
+
+    private static function opaqueDecimal(string $value): string
+    {
+        // precision and scale, then the value as a DECIMAL column stores it
+        return DecimalDecoder::decode(new BinaryDataReader(substr($value, 2)), ord($value[0]), ord($value[1]));
+    }
+
+    private static function opaqueDateTime(string $value): string
+    {
+        [, $integer, $microseconds] = self::unpackTemporal($value);
+        $date = $integer >> 17;
+        $yearMonth = $date >> 5;
+        $time = $integer % (1 << 17);
+
+        return sprintf('%04d-%02d-%02d ', intdiv($yearMonth, 13), $yearMonth % 13, $date % (1 << 5))
+            . self::formatTime($time >> 12, $time, $microseconds);
+    }
+
+    private static function opaqueTime(string $value): string
+    {
+        [$sign, $integer, $microseconds] = self::unpackTemporal($value);
+
+        return $sign . self::formatTime(($integer >> 12) % (1 << 10), $integer, $microseconds);
+    }
+
+    /**
+     * Temporal values are 8 bytes: (integer part << 24) + microseconds, negated as a whole for negative times.
+     *
+     * @return array{string, int, int} sign, integer part, microseconds
+     *
+     * @see TIME_from_longlong_datetime_packed() in MySQL's mysys/my_time.cc
+     */
+    private static function unpackTemporal(string $value): array
+    {
+        $signed = (int)BinaryDataReader::unpack('P', $value)[1];
+        $packed = abs($signed);
+
+        return [$signed < 0 ? '-' : '', $packed >> 24, $packed % (1 << 24)];
+    }
+
+    /**
+     * @param int $integer holds minutes and seconds in its low 12 bits
+     */
+    private static function formatTime(int $hour, int $integer, int $microseconds): string
+    {
+        return sprintf('%02d:%02d:%02d.%06d', $hour, ($integer >> 6) % (1 << 6), $integer % (1 << 6), $microseconds);
     }
 
     private function readLiteral(): ?bool
@@ -340,12 +401,31 @@ readonly class JsonBinaryDecoderService
         if ($jsonBinaryDecoderValue->isResolved === false) {
             $this->ensureOffset($jsonBinaryDecoderValue->containerStart, $jsonBinaryDecoderValue->offset);
             $this->parseJson($jsonBinaryDecoderValue->type);
-        } elseif ($jsonBinaryDecoderValue->value === null) {
+        } else {
+            $this->formatScalar($jsonBinaryDecoderValue);
+        }
+    }
+
+    /**
+     * The JSON type of the binary value, not the PHP type it was read as, decides about quoting: a large integer
+     * is read as a string but is a number, and the string "5" is not.
+     */
+    private function formatScalar(JsonBinaryDecoderValue $jsonBinaryDecoderValue): void
+    {
+        $value = $jsonBinaryDecoderValue->value;
+        $text = is_scalar($value) ? (string)$value : '';
+
+        if ($value === null) {
             $this->jsonBinaryDecoderFormatter->formatValueNull();
-        } elseif (is_bool($jsonBinaryDecoderValue->value)) {
-            $this->jsonBinaryDecoderFormatter->formatValueBool($jsonBinaryDecoderValue->value);
-        } elseif (is_numeric($jsonBinaryDecoderValue->value)) {
-            $this->jsonBinaryDecoderFormatter->formatValueNumeric($jsonBinaryDecoderValue->value);
+        } elseif (is_bool($value)) {
+            $this->jsonBinaryDecoderFormatter->formatValueBool($value);
+        } elseif ($jsonBinaryDecoderValue->type === self::DOUBLE) {
+            // keeps 2.0 a floating point number
+            $this->jsonBinaryDecoderFormatter->formatValueNumeric(json_encode($value, JSON_PRESERVE_ZERO_FRACTION | JSON_THROW_ON_ERROR));
+        } elseif ($jsonBinaryDecoderValue->type >= self::INT16 && $jsonBinaryDecoderValue->type <= self::UINT64) {
+            $this->jsonBinaryDecoderFormatter->formatValueNumeric($text);
+        } else {
+            $this->jsonBinaryDecoderFormatter->formatValue($text);
         }
     }
 

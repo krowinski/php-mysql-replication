@@ -6,12 +6,17 @@ namespace MySQLReplication\Repository;
 
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception;
+use Doctrine\DBAL\Exception\ConnectionLost;
+use Doctrine\DBAL\Exception\DriverException;
 use MySQLReplication\BinLog\BinLogException;
 use MySQLReplication\BinLog\BinLogServerInfo;
 use MySQLReplication\Exception\MySQLReplicationException;
 
 class MySQLRepository implements RepositoryInterface, PingableConnection
 {
+    /** CR_SERVER_LOST: DBAL does not report it as ConnectionLost, unlike "server has gone away". */
+    private const LOST_DURING_QUERY = 2013;
+
     private ?string $version = null;
 
     public function __construct(
@@ -44,29 +49,28 @@ class MySQLRepository implements RepositoryInterface, PingableConnection
                 ORDINAL_POSITION
        ';
 
-        return FieldDTOCollection::makeFromArray($this->getConnection() ->fetchAllAssociative($sql, [$database, $table]));
+        return FieldDTOCollection::makeFromArray(
+            $this->query(static fn (Connection $connection) => $connection->fetchAllAssociative($sql, [$database, $table]))
+        );
     }
 
     public function isCheckSum(): bool
     {
-        $res = $this->getConnection()
-            ->fetchAssociative('SHOW GLOBAL VARIABLES LIKE "BINLOG_CHECKSUM"');
+        $res = $this->fetchAssociative('SHOW GLOBAL VARIABLES LIKE "BINLOG_CHECKSUM"');
 
         return isset($res['Value']) && $res['Value'] !== 'NONE';
     }
 
     public function isRowFormat(): bool
     {
-        $res = $this->getConnection()
-            ->fetchAssociative('SHOW GLOBAL VARIABLES LIKE "binlog_format"');
+        $res = $this->fetchAssociative('SHOW GLOBAL VARIABLES LIKE "binlog_format"');
 
         return isset($res['Value']) && $res['Value'] === 'ROW';
     }
 
     public function isRowImageFull(): bool
     {
-        $res = $this->getConnection()
-            ->fetchAssociative('SHOW GLOBAL VARIABLES LIKE "binlog_row_image"');
+        $res = $this->fetchAssociative('SHOW GLOBAL VARIABLES LIKE "binlog_row_image"');
 
         // versions without this variable have no partial row image mode
         return !isset($res['Value']) || $res['Value'] === 'FULL';
@@ -78,8 +82,7 @@ class MySQLRepository implements RepositoryInterface, PingableConnection
             return $this->version;
         }
 
-        $res = $this->getConnection()
-            ->fetchAssociative('SHOW VARIABLES LIKE "version"');
+        $res = $this->fetchAssociative('SHOW VARIABLES LIKE "version"');
 
         return $this->version = (isset($res['Value']) && is_scalar($res['Value']) ? (string)$res['Value'] : '');
     }
@@ -91,8 +94,7 @@ class MySQLRepository implements RepositoryInterface, PingableConnection
             ? 'SELECT @@GLOBAL.gtid_current_pos AS Gtid_Executed'
             : 'SELECT @@GLOBAL.GTID_EXECUTED AS Gtid_Executed';
 
-        $res = $this->getConnection()
-            ->fetchAssociative($sql);
+        $res = $this->fetchAssociative($sql);
 
         return isset($res['Gtid_Executed']) && is_scalar($res['Gtid_Executed']) ? (string)$res['Gtid_Executed'] : '';
     }
@@ -100,8 +102,9 @@ class MySQLRepository implements RepositoryInterface, PingableConnection
     public function isSemiSyncEnabled(): bool
     {
         // MySQL 8.0.26 renamed rpl_semi_sync_master_enabled to rpl_semi_sync_source_enabled
-        $rows = $this->getConnection()
-            ->fetchAllAssociative("SHOW GLOBAL VARIABLES WHERE Variable_name IN ('rpl_semi_sync_master_enabled', 'rpl_semi_sync_source_enabled')");
+        $rows = $this->query(static fn (Connection $connection) => $connection->fetchAllAssociative(
+            "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('rpl_semi_sync_master_enabled', 'rpl_semi_sync_source_enabled')"
+        ));
 
         foreach ($rows as $row) {
             if (isset($row['Value']) && $row['Value'] === 'ON') {
@@ -120,8 +123,7 @@ class MySQLRepository implements RepositoryInterface, PingableConnection
             $query = 'SHOW BINARY LOG STATUS';
         }
 
-        $data = $this->getConnection()
-            ->fetchAssociative($query);
+        $data = $this->fetchAssociative($query);
         if ($data === false || $data === []) {
             throw new BinLogException(MySQLReplicationException::BINLOG_NOT_ENABLED, MySQLReplicationException::BINLOG_NOT_ENABLED_CODE);
         }
@@ -139,10 +141,32 @@ class MySQLRepository implements RepositoryInterface, PingableConnection
         }
     }
 
-    private function getConnection(): Connection
+    private function fetchAssociative(string $sql): array|false
     {
-        // In DBAL 4.x, connections handle reconnection automatically
-        // No need for manual ping/reconnect logic
-        return $this->connection;
+        return $this->query(static fn (Connection $connection) => $connection->fetchAssociative($sql));
+    }
+
+    /**
+     * The control connection sits idle for long stretches, so the server or the network may drop it. The first
+     * query after that fails; it is repeated once on a new connection, which is safe as every query only reads.
+     *
+     * @template T
+     * @param callable(Connection): T $query
+     * @return T
+     */
+    private function query(callable $query): mixed
+    {
+        try {
+            return $query($this->connection);
+        } catch (DriverException $exception) {
+            if (!$exception instanceof ConnectionLost && $exception->getCode() !== self::LOST_DURING_QUERY) {
+                throw $exception;
+            }
+        }
+
+        // the next query connects again
+        $this->connection->close();
+
+        return $query($this->connection);
     }
 }

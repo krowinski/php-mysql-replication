@@ -29,6 +29,27 @@ class GtidTest extends TestCase
         self::assertSame(40, $this->getGtid('9b1c8d18-2a76-11e5-a26b-000c2976f3f3:1-177592')->getEncodedLength());
     }
 
+    public function testShouldEncodeSeveralIntervals(): void
+    {
+        $gtid = $this->getGtid('9b1c8d18-2a76-11e5-a26b-000c2976f3f3:1-5:7-9');
+
+        self::assertSame(
+            '9b1c8d182a7611e5a26b000c2976f3f30200000000000000'
+            . '01000000000000000600000000000000'
+            . '07000000000000000a00000000000000',
+            bin2hex($gtid->getEncoded())
+        );
+        self::assertSame(strlen($gtid->getEncoded()), $gtid->getEncodedLength());
+    }
+
+    public function testShouldIgnoreWhitespaceAroundGtid(): void
+    {
+        self::assertSame(
+            $this->getGtid('9b1c8d18-2a76-11e5-a26b-000c2976f3f3:1-5')->getEncoded(),
+            $this->getGtid("\n9b1c8d18-2a76-11e5-a26b-000c2976f3f3:1-5\n")->getEncoded()
+        );
+    }
+
     public function testShouldThrowErrorOnIncorrectGtid(): void
     {
         $this->expectException(GtidException::class);
