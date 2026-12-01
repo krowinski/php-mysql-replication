@@ -11,6 +11,8 @@ use InvalidArgumentException;
  *
  * The stream is non-blocking and every wait goes through stream_select(), so the timeout always measures the
  * time without progress, whatever interrupts the wait.
+ *
+ * Reads are silenced with "@", everything else through quietly(), which also keeps the message of a failure.
  */
 class Socket implements TlsSocketInterface
 {
@@ -148,9 +150,10 @@ class Socket implements TlsSocketInterface
         $stream = $this->getStream();
 
         // The common case, taken for every event of a busy stream: one read returns the whole packet. Read before
-        // waiting, as TLS may already hold decrypted bytes that select() knows nothing about. The error silencing
-        // operator is enough here: it is what keeps a warning from reaching an error handler that throws, and a
-        // handler of our own around every read costs more than the read itself.
+        // waiting, as TLS may already hold decrypted bytes that select() knows nothing about.
+        // Unlike the other calls here (see quietly()), this one is silenced with "@": that suffices for an error
+        // handler that honours error_reporting(), as Laravel's and Symfony's do, and a handler of our own around
+        // every read costs more than the read.
         $chunk = @fread($stream, min($length, self::READ_CHUNK_LENGTH));
         if (is_string($chunk) && strlen($chunk) === $length) {
             return $chunk;
@@ -168,8 +171,7 @@ class Socket implements TlsSocketInterface
     private function readRemainder($stream, int $length, string|false $chunk): string
     {
         $data = '';
-        // hrtime(true) at the last progress; taken only when waiting begins
-        $idleSince = null;
+        $idleSince = hrtime(true);
 
         while (true) {
             if (!is_string($chunk)) {
@@ -182,13 +184,12 @@ class Socket implements TlsSocketInterface
                 if (strlen($data) === $length) {
                     return $data;
                 }
-                $idleSince = null;
+                $idleSince = hrtime(true);
             } else {
                 if (feof($stream)) {
                     throw new SocketException(SocketException::SOCKET_DISCONNECTED_MESSAGE, SocketException::SOCKET_DISCONNECTED_CODE);
                 }
 
-                $idleSince ??= hrtime(true);
                 if (!$this->wait(false, $idleSince)) {
                     throw new SocketException(sprintf(SocketException::SOCKET_READ_TIMEOUT_MESSAGE, $this->timeoutSeconds, strlen($data), $length), SocketException::SOCKET_READ_TIMEOUT_CODE);
                 }
