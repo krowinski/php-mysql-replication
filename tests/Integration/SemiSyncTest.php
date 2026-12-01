@@ -55,9 +55,14 @@ class SemiSyncTest extends BaseCase
         $factory->consume();
 
         // the INSERT blocks its session until the acknowledgement arrives, so it runs in another process
-        $insert = '(new PDO("mysql:host=" . getenv("DB_HOST") . ";port=" . (getenv("DB_PORT") ?: 3306), '
-            . 'getenv("DB_USER") ?: "root", getenv("DB_PASSWORD") ?: "root"))'
-            . '->exec("INSERT INTO ' . $this->database . '.test VALUES (1)");';
+        // the same connection settings as the test itself: the CI runner defines no DB_* variables
+        $insert = sprintf(
+            '(new PDO(%s, %s, %s))->exec(%s);',
+            var_export('mysql:host=' . (getenv('DB_HOST') ?: '0.0.0.0') . ';port=' . (getenv('DB_PORT') ?: 3306), true),
+            var_export(getenv('DB_USER') ?: 'root', true),
+            var_export(getenv('DB_PASSWORD') ?: 'root', true),
+            var_export('INSERT INTO ' . $this->database . '.test VALUES (1)', true)
+        );
         $writer = proc_open([PHP_BINARY, '-r', $insert], [], $pipes);
         self::assertIsResource($writer);
         for ($i = 0; $i < 20 && $this->semiSyncStatus('yes_tx') === $acknowledged; ++$i) {

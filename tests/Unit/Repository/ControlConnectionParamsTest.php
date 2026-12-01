@@ -14,10 +14,12 @@ use MySQLReplication\Config\ConfigBuilder;
 use MySQLReplication\Exception\MySQLReplicationException;
 use MySQLReplication\Repository\ControlConnectionParams;
 use MySQLReplication\Repository\MySQLRepository;
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 
 class ControlConnectionParamsTest extends TestCase
 {
+    #[RequiresPhpExtension('pdo_mysql')]
     public function testShouldPassTheCertificateAuthorityAndClientCertificate(): void
     {
         $params = ControlConnectionParams::from(
